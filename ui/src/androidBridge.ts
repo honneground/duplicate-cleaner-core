@@ -216,6 +216,7 @@ export function startAndroidSafScan(
     excluded_extensions: string[];
     include_hidden: boolean;
     min_size: number;
+    mode?: "standard" | "fast";
   }
 ): Promise<ScanReport> {
   return new Promise((resolve, reject) => {

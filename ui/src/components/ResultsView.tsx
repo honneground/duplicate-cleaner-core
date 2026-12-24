@@ -53,7 +53,13 @@ function resolveFileCategory(name: string, formatGroups: FormatGroup[]): FileCat
               ? "video"
               : id.startsWith("audio")
                 ? "audio"
-                : id.startsWith("doc")
+                : id.startsWith("doc") ||
+                    id === "pdf" ||
+                    id === "office" ||
+                    id === "odf" ||
+                    id === "epub" ||
+                    id === "text" ||
+                    id === "markup"
                   ? "document"
                   : id.startsWith("arch")
                     ? "archive"

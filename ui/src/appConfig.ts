@@ -34,6 +34,10 @@ export type CleanerAppConfig = {
   exactFileDescriptionNative: string;
   exactFileDescriptionWeb: string;
   standardDescription?: string;
+  standardDescriptionWeb?: string;
+  standardAnalyzingLabel?: string;
+  webStandardFingerprint?: (file: File) => Promise<{ hashHex: string; width?: number; height?: number }>;
+  webPickerStartIn?: "pictures" | "documents" | "downloads";
   formatFilterMode: "formats" | "categories_with_other";
   formatFilterTitle: string;
   formatHelpTitle: string;

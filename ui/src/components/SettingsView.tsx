@@ -315,7 +315,9 @@ export function SettingsView({
                     ? isWeb
                       ? config.exactFileDescriptionWeb
                       : config.exactFileDescriptionNative
-                    : config.standardDescription ??
+                    : (isWeb && config.standardDescriptionWeb
+                        ? config.standardDescriptionWeb
+                        : config.standardDescription) ??
                       "Exact pixels · Matches identical images across formats and metadata"}
                 </span>
               </div>

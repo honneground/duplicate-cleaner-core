@@ -71,7 +71,14 @@ function escapeRegex(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function configureSafAndroid({ appName, slug, repoSlug, defaultLightBg, defaultDarkBg }) {
+export function configureSafAndroid({
+  appName,
+  slug,
+  repoSlug,
+  defaultLightBg,
+  defaultDarkBg,
+  canonicalMode = "none",
+}) {
   const androidMain = path.resolve(
     process.cwd(),
     "src-tauri",
@@ -219,17 +226,22 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
+import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.ZipInputStream
 
 class MainActivity : TauriActivity() {
   override val handleBackNavigation: Boolean = false
@@ -269,9 +281,11 @@ class MainActivity : TauriActivity() {
   private val progTotal = AtomicInteger(0)
   private val progPhase = AtomicReference("")
   private val nextId = AtomicInteger(1)
+  private val canonicalMode = "${canonicalMode}"
   private val sessionEntries = ConcurrentHashMap<Int, SafEntry>()
   @Volatile private var sessionGroups: List<List<SafEntry>> = emptyList()
   @Volatile private var sessionRootTreeUris: List<String> = emptyList()
+  @Volatile private var sessionExactFile: Boolean = true
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -475,6 +489,176 @@ class MainActivity : TauriActivity() {
     return if (dot > 0 && dot < name.length - 1) name.substring(dot + 1).lowercase() else ""
   }
 
+  private fun updateLengthPrefixed(md: MessageDigest, bytes: ByteArray) {
+    val lenBuf = ByteBuffer.allocate(8)
+    val len = bytes.size.toLong()
+    for (shift in 0 until 64 step 8) {
+      lenBuf.put(((len ushr shift) and 0xFFL).toByte())
+    }
+    md.update(lenBuf.array())
+    md.update(bytes)
+  }
+
+  private fun updateDigestHex(md: MessageDigest): String {
+    val digest = md.digest()
+    val sb = StringBuilder(digest.size * 2)
+    for (b in digest) sb.append(String.format("%02x", b))
+    return sb.toString()
+  }
+
+  private fun normalizeLineEndings(s: String): String =
+    s.replace("\\r\\n", "\\n").replace("\\r", "\\n")
+
+  private fun normalizeOoxmlXml(entryPath: String, text: String): String {
+    var out = normalizeLineEndings(text)
+    out = out.replace(
+      Regex("""\\s+(?:w:rsid(?:RPr|RDefault|R|P|Tr|Sect|Del|Ins)?|w14:paraId|w14:textId)=("[^"]*"|'[^']*')"""),
+      ""
+    )
+    out = out.replace(Regex("""<w:rsids\\b[\\s\\S]*?</w:rsids>"""), "")
+    if (entryPath.equals("[Content_Types].xml", ignoreCase = true)) {
+      out = out.replace(
+        Regex("""<Override\\b[^>]*PartName="/docProps/[^"]*"[^>]*/>"""),
+        ""
+      )
+    } else if (entryPath.equals("_rels/.rels", ignoreCase = true)) {
+      out = out.replace(
+        Regex("""<Relationship\\b[^>]*Target="/?docProps/[^"]*"[^>]*/>"""),
+        ""
+      )
+    }
+    return out
+  }
+
+  private fun normalizeEpubOpf(text: String): String {
+    var out = normalizeLineEndings(text)
+    out = out.replace(
+      Regex("""<meta\\b[^>]*property=["']dcterms:modified["'][^>]*>[\\s\\S]*?</meta>"""),
+      ""
+    )
+    return out
+  }
+
+  private fun readAllBytes(docUri: Uri): ByteArray {
+    val stream = contentResolver.openInputStream(docUri)
+      ?: throw IllegalStateException("Cannot open file")
+    stream.use { input ->
+      val out = ByteArrayOutputStream()
+      val buf = ByteArray(64 * 1024)
+      while (true) {
+        if (cancelFlag.get()) throw IllegalStateException("Scan cancelled")
+        val n = input.read(buf)
+        if (n <= 0) break
+        out.write(buf, 0, n)
+      }
+      return out.toByteArray()
+    }
+  }
+
+  private fun decodeStrictUtf8(bytes: ByteArray): String? {
+    return try {
+      val decoder = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+      decoder.decode(ByteBuffer.wrap(bytes)).toString()
+    } catch (_: CharacterCodingException) {
+      null
+    }
+  }
+
+  private fun canonicalDocumentHash(docUri: Uri, name: String): String {
+    val ext = fileExtension(name)
+    val plainTextExts = setOf("txt", "md", "csv", "json", "xml", "html", "htm", "tex")
+    val ooxmlExts = setOf("docx", "xlsx", "pptx")
+    val odfExts = setOf("odt", "ods", "odp")
+
+    if (ext in plainTextExts) {
+      val raw = readAllBytes(docUri)
+      val decoded = decodeStrictUtf8(raw)
+      val md = MessageDigest.getInstance("SHA-256")
+      if (decoded != null) {
+        val stripped = if (decoded.startsWith("\\uFEFF")) decoded.substring(1) else decoded
+        val normalized = normalizeLineEndings(stripped).toByteArray(Charsets.UTF_8)
+        md.update("doc:text:v1\\u0000".toByteArray(Charsets.UTF_8))
+        md.update(normalized)
+      } else {
+        md.update("doc:raw-text:v1\\u0000".toByteArray(Charsets.UTF_8))
+        md.update(raw)
+      }
+      return updateDigestHex(md)
+    }
+
+    if (ext in ooxmlExts || ext in odfExts || ext == "epub") {
+      val entries = TreeMap<String, ByteArray>()
+      val stream = contentResolver.openInputStream(docUri)
+        ?: throw IllegalStateException("Cannot open container")
+      stream.use { input ->
+        ZipInputStream(input).use { zip ->
+          val buf = ByteArray(16 * 1024)
+          while (true) {
+            if (cancelFlag.get()) throw IllegalStateException("Scan cancelled")
+            val entry = zip.nextEntry ?: break
+            if (entry.isDirectory) continue
+            val normPath = entry.name.replace('\\\\', '/').trimStart('/')
+            val lower = normPath.lowercase()
+            val skip = when {
+              ext in ooxmlExts -> lower.startsWith("docprops/")
+              ext in odfExts -> lower == "meta.xml" || lower.startsWith("thumbnails/")
+              else -> false
+            }
+            if (skip) continue
+            val out = ByteArrayOutputStream()
+            while (true) {
+              val n = zip.read(buf)
+              if (n <= 0) break
+              out.write(buf, 0, n)
+            }
+            var data = out.toByteArray()
+            if (ext in ooxmlExts && (lower.endsWith(".xml") || lower.endsWith(".rels"))) {
+              val text = decodeStrictUtf8(data)
+              if (text != null) {
+                data = normalizeOoxmlXml(normPath, text).toByteArray(Charsets.UTF_8)
+              }
+            } else if (ext == "epub" && lower.endsWith(".opf")) {
+              val text = decodeStrictUtf8(data)
+              if (text != null) {
+                data = normalizeEpubOpf(text).toByteArray(Charsets.UTF_8)
+              }
+            }
+            entries[normPath] = data
+          }
+        }
+      }
+      if (entries.isEmpty()) {
+        throw IllegalStateException("Invalid or empty document container")
+      }
+      val md = MessageDigest.getInstance("SHA-256")
+      val prefix = when {
+        ext in ooxmlExts -> "doc:ooxml:$ext:v1\\u0000"
+        ext in odfExts -> "doc:odf:$ext:v1\\u0000"
+        else -> "doc:epub:v1\\u0000"
+      }
+      md.update(prefix.toByteArray(Charsets.UTF_8))
+      val countBuf = ByteBuffer.allocate(8)
+      val countLong = entries.size.toLong()
+      for (shift in 0 until 64 step 8) {
+        countBuf.put(((countLong ushr shift) and 0xFFL).toByte())
+      }
+      md.update(countBuf.array())
+      for ((entryPath, data) in entries) {
+        updateLengthPrefixed(md, entryPath.toByteArray(Charsets.UTF_8))
+        updateLengthPrefixed(md, data)
+      }
+      return updateDigestHex(md)
+    }
+
+    val raw = readAllBytes(docUri)
+    val md = MessageDigest.getInstance("SHA-256")
+    md.update("doc:raw:$ext:v1\\u0000".toByteArray(Charsets.UTF_8))
+    md.update(raw)
+    return updateDigestHex(md)
+  }
+
   private fun bucketValid(items: List<Boolean>, compareMode: Boolean): Boolean {
     if (items.size < 2) return false
     if (!compareMode) return true
@@ -494,6 +678,9 @@ class MainActivity : TauriActivity() {
         val includeSubfolders = opts.optBoolean("include_subfolders", true)
         val includeHidden = opts.optBoolean("include_hidden", false)
         val minSize = opts.optLong("min_size", 0L).coerceAtLeast(0L)
+        val scanMode = opts.optString("mode", "fast")
+        val useCanonicalDoc = canonicalMode == "document" && scanMode == "standard"
+        sessionExactFile = !useCanonicalDoc
         val extArr = opts.optJSONArray("extensions") ?: JSONArray()
         val allowedExt = HashSet<String>()
         for (i in 0 until extArr.length()) {
@@ -596,70 +783,81 @@ class MainActivity : TauriActivity() {
           walkDir(treeUri, rootDocId, label, emptyList(), rank, isProt)
         }
 
-        // Stage 2: Size bucket -> 4 KiB head/tail quick sample (> 8 KiB)
-        val bySize = HashMap<Long, ArrayList<DiscoveredSafItem>>()
-        for (item in discovered) {
-          bySize.getOrPut(item.size) { ArrayList() }.add(item)
-        }
-        val sizeSurvivors = ArrayList<DiscoveredSafItem>()
-        for (bucket in bySize.values) {
-          if (bucketValid(bucket.map { it.isProtected }, compareMode)) {
-            sizeSurvivors.addAll(bucket)
+        // Stage 2: Exact-file mode uses size bucket -> 4 KiB head/tail quick sample (> 8 KiB).
+        val hashCandidates = ArrayList<DiscoveredSafItem>()
+        if (useCanonicalDoc) {
+          hashCandidates.addAll(discovered)
+        } else {
+          val bySize = HashMap<Long, ArrayList<DiscoveredSafItem>>()
+          for (item in discovered) {
+            bySize.getOrPut(item.size) { ArrayList() }.add(item)
           }
-        }
-
-        val smallItems = sizeSurvivors.filter { it.size <= 8192L }
-        val largeItems = sizeSurvivors.filter { it.size > 8192L }
-        val hashCandidates = ArrayList<DiscoveredSafItem>(smallItems)
-
-        if (largeItems.isNotEmpty()) {
-          setProgress("Sampling candidates", 0, largeItems.size)
-          val byQuick = HashMap<String, ArrayList<DiscoveredSafItem>>()
-          for ((idx, item) in largeItems.withIndex()) {
-            if (cancelFlag.get()) throw IllegalStateException("Scan cancelled")
-            try {
-              val key = "\${item.size}:\${quickSampleHash(item.docUri, item.size)}"
-              byQuick.getOrPut(key) { ArrayList() }.add(item)
-            } catch (e: Exception) {
-              errors.put("\${item.displayPath} — \${e.message ?: "Read failed"}")
-            }
-            progDone.set(idx + 1)
-          }
-          for (bucket in byQuick.values) {
+          val sizeSurvivors = ArrayList<DiscoveredSafItem>()
+          for (bucket in bySize.values) {
             if (bucketValid(bucket.map { it.isProtected }, compareMode)) {
-              hashCandidates.addAll(bucket)
+              sizeSurvivors.addAll(bucket)
+            }
+          }
+
+          val smallItems = sizeSurvivors.filter { it.size <= 8192L }
+          val largeItems = sizeSurvivors.filter { it.size > 8192L }
+          hashCandidates.addAll(smallItems)
+
+          if (largeItems.isNotEmpty()) {
+            setProgress("Sampling candidates", 0, largeItems.size)
+            val byQuick = HashMap<String, ArrayList<DiscoveredSafItem>>()
+            for ((idx, item) in largeItems.withIndex()) {
+              if (cancelFlag.get()) throw IllegalStateException("Scan cancelled")
+              try {
+                val key = "\${item.size}:\${quickSampleHash(item.docUri, item.size)}"
+                byQuick.getOrPut(key) { ArrayList() }.add(item)
+              } catch (e: Exception) {
+                errors.put("\${item.displayPath} — \${e.message ?: "Read failed"}")
+              }
+              progDone.set(idx + 1)
+            }
+            for (bucket in byQuick.values) {
+              if (bucketValid(bucket.map { it.isProtected }, compareMode)) {
+                hashCandidates.addAll(bucket)
+              }
             }
           }
         }
 
-        // Stage 3: Full streaming SHA-256
-        setProgress("Hashing files", 0, hashCandidates.size)
+        // Stage 3: Full streaming SHA-256 (exact-file) or canonical document fingerprint (Standard)
+        setProgress(if (useCanonicalDoc) "Analyzing documents" else "Hashing files", 0, hashCandidates.size)
         val byHash = HashMap<String, ArrayList<SafEntry>>()
         for ((idx, item) in hashCandidates.withIndex()) {
           if (cancelFlag.get()) throw IllegalStateException("Scan cancelled")
           try {
-            val (hashHex, readSize) = streamSha256(item.docUri)
-            if (readSize != item.size) {
-              errors.put("\${item.displayPath} — File changed during scan")
+            val hashHex = if (useCanonicalDoc) {
+              canonicalDocumentHash(item.docUri, item.name)
             } else {
-              val id = nextId.getAndIncrement()
-              val entry = SafEntry(
-                id = id,
-                docUri = item.docUri,
-                treeUri = item.treeUri,
-                docId = item.docId,
-                parentDocIds = item.parentDocIds,
-                name = item.name,
-                displayPath = item.displayPath,
-                rank = item.rank,
-                isProtected = item.isProtected,
-                size = item.size,
-                lastModified = item.lastModified,
-                sha256 = hashHex
-              )
-              sessionEntries[id] = entry
-              byHash.getOrPut(hashHex) { ArrayList() }.add(entry)
+              val (rawHash, readSize) = streamSha256(item.docUri)
+              if (readSize != item.size) {
+                errors.put("\${item.displayPath} — File changed during scan")
+                progDone.set(idx + 1)
+                continue
+              }
+              rawHash
             }
+            val id = nextId.getAndIncrement()
+            val entry = SafEntry(
+              id = id,
+              docUri = item.docUri,
+              treeUri = item.treeUri,
+              docId = item.docId,
+              parentDocIds = item.parentDocIds,
+              name = item.name,
+              displayPath = item.displayPath,
+              rank = item.rank,
+              isProtected = item.isProtected,
+              size = item.size,
+              lastModified = item.lastModified,
+              sha256 = hashHex
+            )
+            sessionEntries[id] = entry
+            byHash.getOrPut(hashHex) { ArrayList() }.add(entry)
           } catch (e: IllegalStateException) {
             if (e.message == "Scan cancelled") throw e
             errors.put("\${item.displayPath} — \${e.message ?: "Hash failed"}")
@@ -818,11 +1016,13 @@ class MainActivity : TauriActivity() {
             if (kMeta.first != keeper.size || vMeta.first != victim.size) {
               throw IllegalStateException("File changed since scan")
             }
-            val (kHash, _) = streamSha256(keeper.docUri)
-            val (vHash, _) = streamSha256(victim.docUri)
+            val exactMode = sessionExactFile
+            val kHash = if (exactMode) streamSha256(keeper.docUri).first else canonicalDocumentHash(keeper.docUri, keeper.name)
+            val vHash = if (exactMode) streamSha256(victim.docUri).first else canonicalDocumentHash(victim.docUri, victim.name)
             if (kHash != keeper.sha256 || vHash != victim.sha256 || kHash != vHash) {
               throw IllegalStateException("File content changed since scan")
             }
+            val expectedRawHash = if (exactMode) victim.sha256 else streamSha256(victim.docUri).first
 
             if (actionKind == "folder" && destTreeUri != null && destDocId != null) {
               val parentUri = DocumentsContract.buildDocumentUriUsingTree(destTreeUri, destDocId)
@@ -858,7 +1058,7 @@ class MainActivity : TauriActivity() {
                   throw IllegalStateException("Incomplete copy to destination")
                 }
                 val (dstHash, dstLen) = streamSha256(createdUri)
-                if (dstLen != victim.size || dstHash != victim.sha256) {
+                if (dstLen != victim.size || dstHash != expectedRawHash) {
                   throw IllegalStateException("Copied file verification failed")
                 }
               } catch (e: Exception) {

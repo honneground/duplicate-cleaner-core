@@ -30,6 +30,7 @@ function main() {
   const mode = config.storageMode || "media_images";
   const opts = {
     storageMode: mode,
+    canonicalMode: config.canonicalMode || "none",
     appName: config.appName || "Duplicate Cleaner",
     slug: config.slug || "duplicate-cleaner",
     repoSlug: config.repoSlug || "honneground/duplicate-cleaner",

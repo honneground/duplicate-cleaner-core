@@ -72,8 +72,13 @@ type WebFileEntry = {
   exactFile: boolean;
 };
 
+export type WebStandardFingerprintFn = (
+  file: File
+) => Promise<{ hashHex: string; width?: number; height?: number }>;
+
 type WebSession = {
   exactFile: boolean;
+  standardFingerprint?: WebStandardFingerprintFn;
   entriesById: Map<number, WebFileEntry>;
   groups: WebFileEntry[][];
   rootHandles: Map<string, WebFileSystemDirectoryHandle>;
@@ -664,6 +669,8 @@ export async function scanWebFolders(
     exact_file_only?: boolean;
     supports_visual_thumbnails?: boolean;
     finding_label?: string;
+    analyzing_label?: string;
+    standard_fingerprint?: WebStandardFingerprintFn;
   },
   onProgress: (p: ProgressSnapshot) => void,
   isCancelled: () => boolean
@@ -796,7 +803,9 @@ export async function scanWebFolders(
     }
   }
 
-  const phase = exactFile ? "Hashing files" : "Reading pixels";
+  const phase = exactFile
+    ? "Hashing files"
+    : options.analyzing_label ?? (supportsThumbs ? "Reading pixels" : "Analyzing files");
   onProgress({ phase, done: 0, total: workItems.length });
 
   const buckets = new Map<string, WebFileEntry[]>();
@@ -813,10 +822,10 @@ export async function scanWebFolders(
         const bytes = await item.file.arrayBuffer();
         hashHex = await sha256Hex(bytes);
       } else {
-        const fp = await computePixelFingerprint(item.file);
+        const fp = await (options.standard_fingerprint ?? computePixelFingerprint)(item.file);
         hashHex = fp.hashHex;
-        width = fp.width;
-        height = fp.height;
+        width = fp.width ?? 0;
+        height = fp.height ?? 0;
       }
       const id = nextId++;
       const entry: WebFileEntry = {
@@ -889,6 +898,7 @@ export async function scanWebFolders(
 
   currentSession = {
     exactFile,
+    standardFingerprint: options.standard_fingerprint,
     entriesById,
     groups: verifiedGroups,
     rootHandles: usedRoots,
@@ -946,7 +956,8 @@ async function findAvailableName(
 async function verifyEntryMatches(
   keep: WebFileEntry,
   victim: WebFileEntry,
-  exactFile: boolean
+  exactFile: boolean,
+  standardFingerprint?: WebStandardFingerprintFn
 ): Promise<void> {
   if (!victim.fileHandle || !victim.parentHandle) {
     throw new Error("Read-only mode cannot modify files");
@@ -966,12 +977,13 @@ async function verifyEntryMatches(
     if (ha !== keep.hashHex || hb !== victim.hashHex) throw new Error("File hash changed since scan");
     return;
   }
+  const fingerprintFn = standardFingerprint ?? computePixelFingerprint;
   const [fk, fv] = await Promise.all([
-    computePixelFingerprint(keepFresh),
-    computePixelFingerprint(victimFresh),
+    fingerprintFn(keepFresh),
+    fingerprintFn(victimFresh),
   ]);
   if (fk.hashHex !== keep.hashHex || fv.hashHex !== victim.hashHex) {
-    throw new Error("Decoded pixels changed since scan");
+    throw new Error("Document or image content changed since scan");
   }
 }
 
@@ -1063,7 +1075,12 @@ export async function runWebCleanup(
     }
     const { victim, keep } = plan[i];
     try {
-      await verifyEntryMatches(keep, victim, currentSession.exactFile);
+      await verifyEntryMatches(
+        keep,
+        victim,
+        currentSession.exactFile,
+        currentSession.standardFingerprint
+      );
       if (action.kind === "folder" && destHandle) {
         const freshFile = await victim.fileHandle!.getFile();
         const bytes = await freshFile.arrayBuffer();

@@ -353,7 +353,8 @@ export function App({ config }: { config: CleanerAppConfig }) {
   ): Promise<void> {
     if (isWeb) {
       try {
-        const startIn = config.supportsVisualThumbnails ? "pictures" : "downloads";
+        const startIn =
+          config.webPickerStartIn ?? (config.supportsVisualThumbnails ? "pictures" : "downloads");
         const selected = await pickWebFolder(config.supportsVisualThumbnails, startIn);
         if (selected) onSelect(selected);
       } catch (err) {
@@ -391,7 +392,8 @@ export function App({ config }: { config: CleanerAppConfig }) {
   ): Promise<void> {
     if (isWeb) {
       try {
-        const startIn = config.supportsVisualThumbnails ? "pictures" : "downloads";
+        const startIn =
+          config.webPickerStartIn ?? (config.supportsVisualThumbnails ? "pictures" : "downloads");
         const folder = await pickWebDestinationFolder(startIn);
         if (folder) onPicked({ path: folder, safUri: null, safLabel: null });
       } catch (err) {
@@ -509,6 +511,8 @@ export function App({ config }: { config: CleanerAppConfig }) {
               exact_file_only: config.scanModes === "exact_file_only",
               supports_visual_thumbnails: config.supportsVisualThumbnails,
               finding_label: config.findingPhaseLabel,
+              analyzing_label: config.standardAnalyzingLabel,
+              standard_fingerprint: config.webStandardFingerprint,
             },
             setProgress,
             () => webCancelledRef.current
@@ -520,6 +524,7 @@ export function App({ config }: { config: CleanerAppConfig }) {
               excluded_extensions: options.excluded_extensions,
               include_hidden: options.include_hidden,
               min_size: options.min_size,
+              mode: options.mode,
             })
           : await invoke<ScanReport>("start_scan", { roots, options });
       setErrors(report.errors);
