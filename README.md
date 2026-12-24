@@ -14,3 +14,9 @@ Shared Rust backend, React/TypeScript Material 3 Expressive UI shell, and build/
 - `scripts`: Shared `sign-release.mjs` (Ed25519 release signing) and `configure-android.mjs` (Android manifest, insets, theme, updater, and storage bridges).
 
 Consumer apps mount this repository as a `core/` Git submodule pinned to a release tag.
+
+## License
+
+Copyright (C) 2026 honneground
+
+This project is licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
