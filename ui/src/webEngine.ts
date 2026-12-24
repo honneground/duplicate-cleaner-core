@@ -91,7 +91,12 @@ let activePickerPrefix = "dic";
 
 export function configureWebEngine(slug: string): void {
   activeDbName = `${slug}-web`;
-  activePickerPrefix = slug.replace(/[^a-z0-9]/gi, "").slice(0, 12) || "dc";
+  const initials = slug
+    .split(/[^a-z0-9]+/i)
+    .filter(Boolean)
+    .map((part) => part[0].toLowerCase())
+    .join("");
+  activePickerPrefix = initials || "dc";
 }
 
 export function isTauriRuntime(): boolean {
