@@ -5,11 +5,10 @@ type IconProps = { className?: string; style?: CSSProperties };
 export function ScanIcon({ className }: IconProps) {
   return (
     <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M3 7V5a2 2 0 0 1 2-2h2" />
-      <path d="M17 3h2a2 2 0 0 1 2 2v2" />
-      <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
-      <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
-      <rect x="7" y="7" width="10" height="10" rx="2" />
+      <path d="M21.2 12a9.2 9.2 0 1 1-2.69-6.51" />
+      <path d="M17.2 12a5.2 5.2 0 1 1-1.52-3.68" />
+      <path d="M12 12 18.51 5.49" />
+      <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
     </svg>
   );
 }
