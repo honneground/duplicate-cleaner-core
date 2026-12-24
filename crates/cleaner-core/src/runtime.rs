@@ -1,5 +1,5 @@
 use crate::{
-    analyzer::FileAnalyzer,
+    analyzer::{AudioMetadata, FileAnalyzer},
     cleaner::{
         execute_cleanup, verify_cleanup_targets, CleanProgress, CleanupAction,
         VerifiedCleanupTargets,
@@ -13,7 +13,8 @@ use serde::Serialize;
 use std::{
     collections::HashSet,
     fs,
-    path::PathBuf,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc, Mutex, OnceLock,
@@ -523,6 +524,175 @@ async fn get_preview(id: usize) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn get_audio_metadata(id: usize) -> Result<AudioMetadata, String> {
+    let path = {
+        let guard = SESSION.lock().map_err(|_| "Session busy".to_string())?;
+        let session = guard.as_ref().ok_or_else(|| "No active scan".to_string())?;
+        session
+            .report
+            .groups
+            .iter()
+            .flatten()
+            .find(|item| item.id == id)
+            .map(|item| item.path.clone())
+            .ok_or_else(|| "Unknown track".to_string())?
+    };
+    let analyzer = rt().analyzer.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        analyzer.audio_metadata(&path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+const MAX_STREAM_CHUNK: u64 = 2 * 1024 * 1024;
+
+fn audio_mime_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("flac") => "audio/flac",
+        Some("wav") => "audio/wav",
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
+        Some("aac") => "audio/aac",
+        Some("ogg") | Some("oga") => "audio/ogg",
+        Some("aif") | Some("aiff") => "audio/aiff",
+        _ => "application/octet-stream",
+    }
+}
+
+fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
+    let raw = header.trim().strip_prefix("bytes=")?;
+    let (start_s, end_s) = raw.split_once('-')?;
+    if total_len == 0 {
+        return None;
+    }
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_s.is_empty() {
+        (start + MAX_STREAM_CHUNK - 1).min(total_len - 1)
+    } else {
+        let parsed: u64 = end_s.parse().ok()?;
+        parsed.min(total_len - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn handle_dcmedia_request(
+    request: tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    use tauri::http::{header, Response, StatusCode};
+
+    let not_found = || {
+        Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(Vec::new())
+            .unwrap()
+    };
+
+    let path_str = request.uri().path();
+    let Some(id_str) = path_str.strip_prefix("/track/") else {
+        return not_found();
+    };
+    let Ok(id) = id_str.parse::<usize>() else {
+        return not_found();
+    };
+    let file_path = {
+        let Ok(guard) = SESSION.lock() else {
+            return not_found();
+        };
+        let Some(session) = guard.as_ref() else {
+            return not_found();
+        };
+        let Some(item) = session.report.groups.iter().flatten().find(|it| it.id == id) else {
+            return not_found();
+        };
+        item.path.clone()
+    };
+
+    let Ok(mut file) = fs::File::open(&file_path) else {
+        return not_found();
+    };
+    let Ok(meta) = file.metadata() else {
+        return not_found();
+    };
+    let total_len = meta.len();
+    let mime = audio_mime_for_path(&file_path);
+
+    let range_hdr = request
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok());
+
+    if let Some(hdr) = range_hdr {
+        let Some((start, end)) = parse_byte_range(hdr, total_len) else {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Vec::new())
+                .unwrap();
+        };
+        let length = (end - start) + 1;
+        let mut buf = vec![0u8; length as usize];
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
+            return not_found();
+        }
+        return Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total_len}"))
+            .header(header::CONTENT_LENGTH, length.to_string())
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(buf)
+            .unwrap();
+    }
+
+    let read_len = total_len.min(MAX_STREAM_CHUNK);
+    let mut buf = vec![0u8; read_len as usize];
+    if file.read_exact(&mut buf).is_err() {
+        return not_found();
+    }
+    let status = if read_len < total_len {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, read_len.to_string())
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+    if read_len < total_len {
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!("bytes 0-{}/{total_len}", read_len - 1),
+        );
+    }
+    builder.body(buf).unwrap()
+}
+
+#[tauri::command]
 async fn start_scan(
     roots: Vec<RootFolder>,
     options: Option<ScanOptions>,
@@ -647,6 +817,7 @@ pub fn run_app(
     let builder = builder.plugin(tauri_plugin_dialog::init());
 
     builder
+        .register_uri_scheme_protocol("dcmedia", |_ctx, request| handle_dcmedia_request(request))
         .setup(|_app| {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
@@ -696,6 +867,7 @@ pub fn run_app(
             cancel_operation,
             get_thumbnail,
             get_preview,
+            get_audio_metadata,
             start_scan,
             prepare_mobile_cleanup,
             clear_scan_session,
@@ -730,5 +902,18 @@ mod theme_tests {
                 text: Some("#E6E0E9".to_string()),
             }
         );
+    }
+
+    #[test]
+    fn parses_http_byte_ranges() {
+        assert_eq!(super::parse_byte_range("bytes=0-1023", 10_000), Some((0, 1023)));
+        assert_eq!(super::parse_byte_range("bytes=1024-", 2000), Some((1024, 1999)));
+        assert_eq!(
+            super::parse_byte_range("bytes=0-", 10 * 1024 * 1024),
+            Some((0, super::MAX_STREAM_CHUNK - 1))
+        );
+        assert_eq!(super::parse_byte_range("bytes=-100", 500), Some((400, 499)));
+        assert_eq!(super::parse_byte_range("bytes=500-", 500), None);
+        assert_eq!(super::parse_byte_range("invalid", 500), None);
     }
 }

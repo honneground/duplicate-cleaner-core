@@ -357,7 +357,7 @@ async function ensureReadWritePermission(handle: WebFileSystemDirectoryHandle): 
 
 async function callDirectoryPicker(
   id: string,
-  startIn: "pictures" | "documents" | "downloads"
+  startIn: "pictures" | "documents" | "downloads" | "music"
 ): Promise<WebFileSystemDirectoryHandle> {
   const picker = (window as unknown as { showDirectoryPicker: ShowDirectoryPickerFn })
     .showDirectoryPicker;
@@ -373,7 +373,7 @@ async function callDirectoryPicker(
 
 export async function pickWebFolder(
   acceptImagesOnly = true,
-  startIn: "pictures" | "documents" | "downloads" = acceptImagesOnly ? "pictures" : "downloads"
+  startIn: "pictures" | "documents" | "downloads" | "music" = acceptImagesOnly ? "pictures" : "downloads"
 ): Promise<string | null> {
   const caps = getWebCapabilities();
   if (caps.supportsFileSystemAccess) {
@@ -390,7 +390,7 @@ export async function pickWebFolder(
 }
 
 export async function pickWebDestinationFolder(
-  startIn: "pictures" | "documents" | "downloads" = "pictures"
+  startIn: "pictures" | "documents" | "downloads" | "music" = "pictures"
 ): Promise<string | null> {
   const caps = getWebCapabilities();
   if (!caps.supportsFileSystemAccess) return null;
@@ -921,6 +921,16 @@ export async function getWebPreview(id: number): Promise<string> {
   const entry = currentSession?.entriesById.get(id);
   if (!entry) throw new Error("Unknown image");
   return renderToDataUrl(entry.file, 1024, 1024, false);
+}
+
+export function getWebAudioObjectUrl(id: number): string | null {
+  const entry = currentSession?.entriesById.get(id);
+  if (!entry) return null;
+  try {
+    return URL.createObjectURL(entry.file);
+  } catch {
+    return null;
+  }
 }
 
 function splitName(fileName: string): [string, string] {

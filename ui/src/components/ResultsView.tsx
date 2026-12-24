@@ -24,10 +24,12 @@ import { formatKeepRuleSummary, toggle, type KeepRuleConfig, type Photo } from "
 import {
   formatBytes,
   formatDate,
+  formatDuration,
   formatPath,
   formatWrappablePath,
   getFileExtension,
   splitPathDisplay,
+  type AudioMetadata,
 } from "../types.ts";
 import { getWebThumbnail } from "../webEngine.ts";
 
@@ -51,7 +53,15 @@ function resolveFileCategory(name: string, formatGroups: FormatGroup[]): FileCat
             ? "image"
             : id.startsWith("video")
               ? "video"
-              : id.startsWith("audio")
+              : id.startsWith("audio") ||
+                  id === "flac" ||
+                  id === "wav" ||
+                  id === "m4a" ||
+                  id === "aac" ||
+                  id === "aiff" ||
+                  id === "mp3" ||
+                  id === "ogg" ||
+                  id === "alac"
                 ? "audio"
                 : id.startsWith("doc") ||
                     id === "pdf" ||
@@ -165,12 +175,95 @@ function GroupThumb({
   );
 }
 
+function AudioGroupThumb({
+  photoId,
+  alt,
+  isWeb,
+  category,
+  onClick,
+}: {
+  photoId: number;
+  alt: string;
+  isWeb: boolean;
+  category: FileCategoryInfo;
+  onClick: () => void;
+}) {
+  const [src, setSrc] = useState<string>(() => thumbCache.get(photoId) || "");
+  const [visible, setVisible] = useState(false);
+  const ref = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || visible) return;
+    if (typeof IntersectionObserver === "undefined") {
+      setVisible(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "120px" }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [visible]);
+
+  useEffect(() => {
+    if (!visible || isWeb) return;
+    const cached = thumbCache.get(photoId);
+    if (cached) {
+      setSrc(cached);
+      return;
+    }
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let alive = true;
+    invoke<string>("get_thumbnail", { id: photoId })
+      .then((url) => {
+        if (url) thumbCache.set(photoId, url);
+        if (alive && url) setSrc(url);
+      })
+      .catch(() => {
+        if (alive) setSrc("error");
+      });
+    return () => {
+      alive = false;
+    };
+  }, [visible, photoId, isWeb]);
+
+  const hasCover = Boolean(src && src !== "error");
+  return (
+    <button
+      ref={ref}
+      type="button"
+      className={`group-thumb ${hasCover ? "" : `file-badge-thumb file-cat-${category.categoryId}`}`}
+      aria-label={`Inspect ${alt}`}
+      onClick={onClick}
+    >
+      {hasCover ? (
+        <img src={src} alt={alt} />
+      ) : (
+        <>
+          <CategoryGlyph categoryId={category.categoryId} className="file-badge-glyph" />
+          <span className="file-badge-ext">{category.extLabel}</span>
+        </>
+      )}
+    </button>
+  );
+}
+
 type ResultsViewProps = {
   groups: Photo[][];
   compare: boolean;
   isWeb?: boolean;
   readOnly?: boolean;
   supportsVisualThumbnails: boolean;
+  supportsAudioPreview?: boolean;
+  audioMeta?: AudioMetadata | null;
+  audioSrc?: string | null;
   formatGroups: FormatGroup[];
   supportsOpenFolder: boolean;
   search: string;
@@ -197,6 +290,9 @@ export function ResultsView({
   isWeb = false,
   readOnly = false,
   supportsVisualThumbnails,
+  supportsAudioPreview = false,
+  audioMeta = null,
+  audioSrc = null,
   formatGroups,
   supportsOpenFolder,
   search,
@@ -252,6 +348,29 @@ export function ResultsView({
   const renderInspectorDetails = () => {
     if (!activePhoto) return null;
     const cat = resolveFileCategory(activePhoto.name, formatGroups);
+    const hasAudioCover = Boolean(supportsAudioPreview && audioMeta?.cover_data_url);
+    const audioSubtitle = supportsAudioPreview
+      ? [audioMeta?.artist, audioMeta?.album].filter(Boolean).join(" · ")
+      : "";
+    const channelLabel = (ch?: number) =>
+      ch === 1 ? "Mono" : ch === 2 ? "Stereo" : ch && ch > 2 ? `${ch}ch` : "";
+    const inspectorStats = supportsAudioPreview
+      ? [
+          cat.extLabel,
+          audioMeta && audioMeta.duration_ms > 0 ? formatDuration(audioMeta.duration_ms) : "",
+          audioMeta && audioMeta.sample_rate > 0
+            ? `${(audioMeta.sample_rate / 1000).toFixed(audioMeta.sample_rate % 1000 === 0 ? 0 : 1)} kHz`
+            : "",
+          audioMeta?.bit_depth ? `${audioMeta.bit_depth}-bit` : "",
+          audioMeta?.bitrate_kbps ? `${audioMeta.bitrate_kbps} kbps` : "",
+          channelLabel(audioMeta?.channels),
+          formatBytes(activePhoto.size),
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : supportsVisualThumbnails && activePhoto.width > 0 && activePhoto.height > 0
+        ? `${activePhoto.width} × ${activePhoto.height} · ${formatBytes(activePhoto.size)}`
+        : `${cat.extLabel} · ${formatBytes(activePhoto.size)}`;
     return (
       <>
         {supportsVisualThumbnails ? (
@@ -264,6 +383,10 @@ export function ResultsView({
               </span>
             )}
           </div>
+        ) : hasAudioCover ? (
+          <div className="audio-cover-stage">
+            <img src={audioMeta!.cover_data_url!} alt={audioMeta?.title || activePhoto.name} />
+          </div>
         ) : (
           <div className={`file-badge-stage file-cat-${cat.categoryId}`}>
             <CategoryGlyph categoryId={cat.categoryId} className="file-badge-stage-icon" />
@@ -274,17 +397,28 @@ export function ResultsView({
 
         <div className="inspector-body">
           <div className="inspector-title-row">
-            <h2 className="inspector-title">{activePhoto.name}</h2>
+            <h2 className="inspector-title">
+              {supportsAudioPreview && audioMeta?.title ? audioMeta.title : activePhoto.name}
+            </h2>
             {supportsVisualThumbnails && activePhoto.frames && activePhoto.frames > 1 && (
               <span className="m3-tag">{activePhoto.frames}f</span>
             )}
           </div>
 
-          <div className="inspector-stats tabular">
-            {supportsVisualThumbnails && activePhoto.width > 0 && activePhoto.height > 0
-              ? `${activePhoto.width} × ${activePhoto.height} · ${formatBytes(activePhoto.size)}`
-              : `${cat.extLabel} · ${formatBytes(activePhoto.size)}`}
-          </div>
+          {audioSubtitle && <div className="inspector-subtitle">{audioSubtitle}</div>}
+
+          <div className="inspector-stats tabular">{inspectorStats}</div>
+
+          {supportsAudioPreview && audioSrc && (
+            <audio
+              key={activePhoto.id}
+              controls
+              preload="metadata"
+              src={audioSrc}
+              className="inspector-audio-player"
+              aria-label={`Preview ${activePhoto.name}`}
+            />
+          )}
 
           <dl className="inspector-meta">
             <div>
@@ -412,6 +546,17 @@ export function ResultsView({
                         photoId={group[0].id}
                         alt={group[0].name}
                         isWeb={isWeb}
+                        onClick={() => {
+                          onSelectPhoto(group[0]);
+                          if (isCompact) setSheetOpen(true);
+                        }}
+                      />
+                    ) : supportsAudioPreview ? (
+                      <AudioGroupThumb
+                        photoId={group[0].id}
+                        alt={group[0].name}
+                        isWeb={isWeb}
+                        category={firstCat}
                         onClick={() => {
                           onSelectPhoto(group[0]);
                           if (isCompact) setSheetOpen(true);

@@ -1,7 +1,35 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export function configureMediaImagesAndroid({ appName, slug, repoSlug, defaultLightBg, defaultDarkBg }) {
+export function configureMediaImagesAndroid(opts) {
+  return configureMediaStoreAndroid(opts, "images");
+}
+
+export function configureMediaAudioAndroid(opts) {
+  return configureMediaStoreAndroid(opts, "audio");
+}
+
+function configureMediaStoreAndroid({ appName, slug, repoSlug, defaultLightBg, defaultDarkBg }, mediaKind = "images") {
+const isAudio = mediaKind === "audio";
+const mediaPermission = isAudio ? "READ_MEDIA_AUDIO" : "READ_MEDIA_IMAGES";
+const mediaStoreCollection = isAudio
+  ? "MediaStore.Audio.Media.EXTERNAL_CONTENT_URI"
+  : "MediaStore.Images.Media.EXTERNAL_CONTENT_URI";
+const mediaRootBranches = isAudio
+  ? `"music" -> "Music"
+      "podcasts" -> "Podcasts"
+      "audiobooks" -> "Audiobooks"
+      "recordings" -> "Recordings"
+      "alarms" -> "Alarms"
+      "notifications" -> "Notifications"
+      "ringtones" -> "Ringtones"`
+  : `"pictures" -> "Pictures"
+      "dcim" -> "DCIM"`;
+const mediaRootHint = isAudio
+  ? "Destination must be inside Music/, Podcasts/, Audiobooks/, or Recordings/ (or enable SAF in Settings)"
+  : "Destination must be inside Pictures/ or DCIM/ (or enable SAF in Settings)";
+const mediaFallbackName = isAudio ? "track" : "image";
+const mediaPluralNoun = isAudio ? "tracks" : "photos";
 
 const androidMain = path.resolve(
   process.cwd(),
@@ -31,7 +59,7 @@ xml = xml.replace(/\s*<uses-permission\s+android:name="android\.permission\.MANA
 const permissions = [
   '    <uses-permission android:name="android.permission.INTERNET" />',
   '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
-  '    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
+  `    <uses-permission android:name="android.permission.${mediaPermission}" />`,
   '    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
   '    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />',
 ];
@@ -384,7 +412,7 @@ class MainActivity : TauriActivity() {
   private fun requiredPhotoPermissions(): Array<String> {
     return when {
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
-        arrayOf(Manifest.permission.READ_MEDIA_IMAGES)
+        arrayOf(Manifest.permission.${mediaPermission})
       }
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
         arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
@@ -448,7 +476,7 @@ class MainActivity : TauriActivity() {
     }
     val candidates = linkedSetOf(rawPath, canonical)
     for (p in candidates) {
-      queryMediaUriByPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, p)?.let { return it }
+      queryMediaUriByPath(${mediaStoreCollection}, p)?.let { return it }
       queryMediaUriByPath(MediaStore.Files.getContentUri("external"), p)?.let { return it }
     }
 
@@ -471,7 +499,7 @@ class MainActivity : TauriActivity() {
       return scannedUri
     }
     for (p in candidates) {
-      queryMediaUriByPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, p)?.let { return it }
+      queryMediaUriByPath(${mediaStoreCollection}, p)?.let { return it }
       queryMediaUriByPath(MediaStore.Files.getContentUri("external"), p)?.let { return it }
     }
     return null
@@ -622,8 +650,7 @@ class MainActivity : TauriActivity() {
     if (segments.isEmpty()) return null
     if (segments.any { it == "." || it == ".." || it.contains('\\u0000') }) return null
     val root = when (segments[0].lowercase()) {
-      "pictures" -> "Pictures"
-      "dcim" -> "DCIM"
+      ${mediaRootBranches}
       else -> return null
     }
     val normalized = if (segments.size == 1) {
@@ -672,7 +699,7 @@ class MainActivity : TauriActivity() {
           continue
         }
 
-        val currentName = queryDisplayName(uri) ?: "image"
+        val currentName = queryDisplayName(uri) ?: "${mediaFallbackName}"
         val (stem, ext) = splitFileName(currentName)
         var renamed = false
         for (i in 1..999) {
@@ -707,7 +734,7 @@ class MainActivity : TauriActivity() {
       count = moved,
       skipped = failed,
       cancelled = false,
-      error = if (moved == 0) lastError.ifEmpty { "Could not move selected photos" } else ""
+      error = if (moved == 0) lastError.ifEmpty { "Could not move selected ${mediaPluralNoun}" } else ""
     )
   }
 
@@ -724,7 +751,7 @@ class MainActivity : TauriActivity() {
           0,
           0,
           false,
-          "Destination must be inside Pictures/ or DCIM/ (or enable SAF in Settings)"
+          "${mediaRootHint}"
         )
         return@Thread
       }

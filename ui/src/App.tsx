@@ -29,6 +29,7 @@ import {
   hasAndroidMediaCleanup,
   hasAndroidPhotoAccess,
   hasAndroidSafScanner,
+  isAndroidAudioMediaStoreFolderPath,
   isAndroidMediaStoreFolderPath,
   isAndroidScopedStorage,
   notifyAndroidMediaScan,
@@ -50,6 +51,7 @@ import {
   clearSavedWebDestination,
   clearWebSession,
   configureWebEngine,
+  getWebAudioObjectUrl,
   getWebCapabilities,
   getWebPreview,
   isTauriRuntime,
@@ -64,6 +66,7 @@ import {
   createDefaultPlatformInfo,
   formatBytes,
   formatPath,
+  type AudioMetadata,
   type PlatformInfo,
   type ProgressSnapshot,
   type RootFolder,
@@ -97,6 +100,14 @@ type BeforeInstallPromptEvent = Event & {
 export function App({ config }: { config: CleanerAppConfig }) {
   const isWeb = !isTauriRuntime();
   const isSafOnlyApp = config.androidStorageMode === "saf";
+  const isAudioMediaMode = config.androidStorageMode === "media_audio";
+  const isValidMediaStorePath = (p: string) =>
+    isAudioMediaMode ? isAndroidAudioMediaStoreFolderPath(p) : isAndroidMediaStoreFolderPath(p);
+  const mediaRootError =
+    config.androidMediaRootError ??
+    (isAudioMediaMode
+      ? "Destination must be inside Music/, Podcasts/, Audiobooks/, or Recordings/ (or enable SAF in Settings)."
+      : "Destination must be inside Pictures/ or DCIM/ (or enable SAF in Settings).");
   const webCaps = useMemo(() => (isWeb ? getWebCapabilities() : null), [isWeb]);
   const webReadOnly = Boolean(isWeb && webCaps?.readOnly);
   const webCancelledRef = useRef(false);
@@ -134,6 +145,8 @@ export function App({ config }: { config: CleanerAppConfig }) {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [activePhoto, setActivePhoto] = useState<Photo>();
   const [preview, setPreview] = useState("");
+  const [audioMeta, setAudioMeta] = useState<AudioMetadata | null>(null);
+  const [audioSrc, setAudioSrc] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<ProgressSnapshot>({ phase: "", done: 0, total: 0 });
@@ -317,6 +330,38 @@ export function App({ config }: { config: CleanerAppConfig }) {
   }, [activePhoto, isWeb, config.supportsVisualThumbnails]);
 
   useEffect(() => {
+    setAudioMeta(null);
+    let createdObjectUrl: string | null = null;
+    if (!activePhoto || !config.supportsAudioPreview) {
+      setAudioSrc(null);
+      return;
+    }
+    if (isWeb) {
+      createdObjectUrl = getWebAudioObjectUrl(activePhoto.id);
+      setAudioSrc(createdObjectUrl);
+      return () => {
+        if (createdObjectUrl) URL.revokeObjectURL(createdObjectUrl);
+      };
+    }
+    const useHttpScheme = platform.os === "windows" || platform.os === "android";
+    const src = useHttpScheme
+      ? `http://dcmedia.localhost/track/${activePhoto.id}`
+      : `dcmedia://localhost/track/${activePhoto.id}`;
+    setAudioSrc(src);
+    let alive = true;
+    invoke<AudioMetadata>("get_audio_metadata", { id: activePhoto.id })
+      .then((meta) => {
+        if (alive) setAudioMeta(meta);
+      })
+      .catch(() => {
+        if (alive) setAudioMeta(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activePhoto, isWeb, platform.os, config.supportsAudioPreview]);
+
+  useEffect(() => {
     if (!groups) return;
     const query = search.trim().toLowerCase();
     const visible = query
@@ -415,12 +460,19 @@ export function App({ config }: { config: CleanerAppConfig }) {
     if (isAndroidScoped) {
       const mediaPresets = platform.suggested_folders.filter((p) => {
         const lower = p.replace(/\\/g, "/").toLowerCase();
-        return lower.endsWith("/pictures") || lower.endsWith("/dcim");
+        return isAudioMediaMode
+          ? lower.endsWith("/music") ||
+              lower.endsWith("/podcasts") ||
+              lower.endsWith("/audiobooks") ||
+              lower.endsWith("/recordings")
+          : lower.endsWith("/pictures") || lower.endsWith("/dcim");
       });
-      const fallbackPresets = ["/storage/emulated/0/Pictures", "/storage/emulated/0/DCIM"];
+      const fallbackPresets = isAudioMediaMode
+        ? ["/storage/emulated/0/Music", "/storage/emulated/0/Podcasts"]
+        : ["/storage/emulated/0/Pictures", "/storage/emulated/0/DCIM"];
       const suggested = mediaPresets.length > 0 ? mediaPresets : fallbackPresets;
       const initialPath =
-        settings.defaultDestination && isAndroidMediaStoreFolderPath(settings.defaultDestination)
+        settings.defaultDestination && isValidMediaStorePath(settings.defaultDestination)
           ? settings.defaultDestination
           : suggested[0];
       await pickFolder(
@@ -430,12 +482,10 @@ export function App({ config }: { config: CleanerAppConfig }) {
           suggestedFolders: suggested,
           initialPath,
           allowNewPath: true,
-          helperNote:
-            "Choose or type a folder inside Pictures/ or DCIM/. New subfolders are created automatically.",
-          validatePath: (p) =>
-            isAndroidMediaStoreFolderPath(p)
-              ? null
-              : "Destination must be inside Pictures/ or DCIM/ (or enable SAF in Settings).",
+          helperNote: isAudioMediaMode
+            ? "Choose or type a folder inside Music/, Podcasts/, Audiobooks/, or Recordings/. New subfolders are created automatically."
+            : "Choose or type a folder inside Pictures/ or DCIM/. New subfolders are created automatically.",
+          validatePath: (p) => (isValidMediaStorePath(p) ? null : mediaRootError),
         }
       );
       return;
@@ -561,8 +611,8 @@ export function App({ config }: { config: CleanerAppConfig }) {
       if (useSafDestination && !confirmState.safUri) return;
       if (!useSafDestination && !confirmState.folder) return;
       if (isAndroidScoped && !isSafOnlyApp && !useSafDestination && confirmState.folder) {
-        if (!isAndroidMediaStoreFolderPath(confirmState.folder)) {
-          showNotice("Destination must be inside Pictures/ or DCIM/ (or enable SAF in Settings)");
+        if (!isValidMediaStorePath(confirmState.folder)) {
+          showNotice(mediaRootError);
           return;
         }
         const targetNorm = normalizeFolderKey(confirmState.folder);
@@ -925,6 +975,9 @@ export function App({ config }: { config: CleanerAppConfig }) {
               isWeb={isWeb}
               readOnly={webReadOnly}
               supportsVisualThumbnails={config.supportsVisualThumbnails}
+              supportsAudioPreview={Boolean(config.supportsAudioPreview)}
+              audioMeta={audioMeta}
+              audioSrc={audioSrc}
               formatGroups={config.formatGroups}
               supportsOpenFolder={platform.supports_open_folder}
               search={search}
@@ -1119,7 +1172,7 @@ export function App({ config }: { config: CleanerAppConfig }) {
               isAndroidScoped &&
               !usingSaf &&
               Boolean(confirmState.folder) &&
-              !isAndroidMediaStoreFolderPath(confirmState.folder!);
+              !isValidMediaStorePath(confirmState.folder!);
             return (
               <>
                 <div className="dest-bar">
@@ -1201,7 +1254,7 @@ export function App({ config }: { config: CleanerAppConfig }) {
                   : !confirmState.folder ||
                     (!isSafOnlyApp &&
                       isAndroidScoped &&
-                      !isAndroidMediaStoreFolderPath(confirmState.folder)))
+                      !isValidMediaStorePath(confirmState.folder)))
               }
               onClick={handleCleanup}
             >

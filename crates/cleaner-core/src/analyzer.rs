@@ -16,6 +16,19 @@ pub struct FileMetrics {
     pub frames: u32,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct AudioMetadata {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub duration_ms: u64,
+    pub sample_rate: u32,
+    pub bit_depth: Option<u8>,
+    pub bitrate_kbps: Option<u32>,
+    pub channels: u8,
+    pub cover_data_url: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct AnalyzedFile {
     pub hash: blake3::Hash,
@@ -114,6 +127,12 @@ pub trait FileAnalyzer: Send + Sync + 'static {
     fn preview(&self, path: &Path, max_w: u32, max_h: u32) -> Result<String> {
         let _ = (path, max_w, max_h);
         Err(anyhow::anyhow!("Previews are not supported for this file type"))
+    }
+
+    /// Optional embedded tags, technical specs, and album cover art for audio apps.
+    fn audio_metadata(&self, path: &Path) -> Result<AudioMetadata> {
+        let _ = path;
+        Err(anyhow::anyhow!("Audio metadata is not supported for this file type"))
     }
 }
 

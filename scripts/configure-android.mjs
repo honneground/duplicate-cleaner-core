@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { configureMediaImagesAndroid } from "./configure-media-images-android.mjs";
+import { configureMediaAudioAndroid, configureMediaImagesAndroid } from "./configure-media-images-android.mjs";
 import { configureSafAndroid } from "./configure-saf-android.mjs";
 
 function parseArgs(argv) {
@@ -42,6 +42,8 @@ function main() {
     configureSafAndroid(opts);
   } else if (mode === "media_images") {
     configureMediaImagesAndroid(opts);
+  } else if (mode === "media_audio") {
+    configureMediaAudioAndroid(opts);
   } else {
     console.error(`Unsupported Android storageMode: ${mode}`);
     process.exit(1);

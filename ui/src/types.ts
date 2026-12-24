@@ -40,6 +40,18 @@ export type DirectoryListing = {
   image_count: number;
 };
 
+export type AudioMetadata = {
+  title?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  duration_ms: number;
+  sample_rate: number;
+  bit_depth?: number | null;
+  bitrate_kbps?: number | null;
+  channels: number;
+  cover_data_url?: string | null;
+};
+
 export function createDefaultPlatformInfo(
   version: string,
   os = "windows",
@@ -67,6 +79,17 @@ export function formatBytes(n: number): string {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
 export function formatDate(timestampMs: number): string {

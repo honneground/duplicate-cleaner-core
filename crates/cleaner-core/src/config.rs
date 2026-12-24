@@ -2,6 +2,8 @@
 pub enum AndroidStorageMode {
     /// Standard Photos permission + MediaStore Trash/Delete/Move (plus optional SAF move).
     MediaImages,
+    /// Standard Audio permission + MediaStore Trash/Delete/Move (plus optional SAF move).
+    MediaAudio,
     /// Storage Access Framework (`ACTION_OPEN_DOCUMENT_TREE`) exclusively — zero storage permissions.
     Saf,
 }

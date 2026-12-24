@@ -134,6 +134,34 @@ export function isAndroidMediaStoreFolderPath(rawPath: string): boolean {
   return root === "pictures" || root === "dcim";
 }
 
+export function isAndroidAudioMediaStoreFolderPath(rawPath: string): boolean {
+  const cleaned = rawPath.replace(/\\/g, "/").trim().replace(/\/+$/, "");
+  let withoutPrefix: string;
+  if (cleaned === "/storage/emulated/0" || cleaned === "/sdcard") {
+    return false;
+  } else if (cleaned.startsWith("/storage/emulated/0/")) {
+    withoutPrefix = cleaned.slice("/storage/emulated/0/".length);
+  } else if (cleaned.startsWith("/sdcard/")) {
+    withoutPrefix = cleaned.slice("/sdcard/".length);
+  } else {
+    withoutPrefix = cleaned.replace(/^\/+/, "");
+  }
+  if (!withoutPrefix) return false;
+  const segments = withoutPrefix.split("/").filter(Boolean);
+  if (segments.length === 0) return false;
+  if (segments.some((s) => s === "." || s === ".." || s.includes("\0"))) return false;
+  const root = segments[0].toLowerCase();
+  return (
+    root === "music" ||
+    root === "podcasts" ||
+    root === "audiobooks" ||
+    root === "recordings" ||
+    root === "alarms" ||
+    root === "notifications" ||
+    root === "ringtones"
+  );
+}
+
 export function copyAndroidText(text: string): boolean {
   try {
     const bridge = window.AndroidSystemBars;

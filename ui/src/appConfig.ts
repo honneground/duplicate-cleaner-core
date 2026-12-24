@@ -12,7 +12,7 @@ export type MinSizeOption = {
   value: number;
 };
 
-export type AndroidStorageMode = "media_images" | "saf";
+export type AndroidStorageMode = "media_images" | "media_audio" | "saf";
 
 export type CleanerAppConfig = {
   appName: string;
@@ -37,7 +37,9 @@ export type CleanerAppConfig = {
   standardDescriptionWeb?: string;
   standardAnalyzingLabel?: string;
   webStandardFingerprint?: (file: File) => Promise<{ hashHex: string; width?: number; height?: number }>;
-  webPickerStartIn?: "pictures" | "documents" | "downloads";
+  webPickerStartIn?: "pictures" | "documents" | "downloads" | "music";
+  androidMediaMoveHint?: string;
+  androidMediaRootError?: string;
   formatFilterMode: "formats" | "categories_with_other";
   formatFilterTitle: string;
   formatHelpTitle: string;
@@ -48,6 +50,7 @@ export type CleanerAppConfig = {
   supportsMinSizeFilter: boolean;
   minSizeOptions?: MinSizeOption[];
   supportsVisualThumbnails: boolean;
+  supportsAudioPreview?: boolean;
   compareLibraryDescription: string;
   compareTargetDescription: string;
   desktopInstallSubtitleWindows: string;

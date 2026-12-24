@@ -112,7 +112,18 @@ export function SettingsView({
   const repoUrl = repoUrlFor(config.repoSlug);
   const releasesUrl = releasesUrlFor(config.repoSlug);
   const showAndroidSafToggle =
-    isAndroidScoped && config.androidStorageMode === "media_images";
+    isAndroidScoped &&
+    (config.androidStorageMode === "media_images" ||
+      config.androidStorageMode === "media_audio");
+  const mediaMoveHint =
+    config.androidMediaMoveHint ??
+    (config.androidStorageMode === "media_audio"
+      ? "Allow moving outside Music/ and Recordings/ via Android folder picker"
+      : "Allow moving outside Pictures/ and DCIM/ via Android folder picker");
+  const mediaMoveShortHint =
+    config.androidStorageMode === "media_audio"
+      ? "Must be under Music/, Podcasts/, Audiobooks/, or Recordings/"
+      : "Must be under Pictures/ or DCIM/";
   const minSizeOptions = config.minSizeOptions ?? DEFAULT_MIN_SIZE_OPTIONS;
 
   async function handleInstallClick() {
@@ -456,7 +467,7 @@ export function SettingsView({
               <div className="setting-copy">
                 <span className="setting-title">Move to any folder (SAF)</span>
                 <span className="setting-sub is-wrap">
-                  Allow moving outside Pictures/ and DCIM/ via Android folder picker
+                  {mediaMoveHint}
                 </span>
               </div>
               <Switch
@@ -493,7 +504,7 @@ export function SettingsView({
                     </span>
                   )}
                   {showAndroidSafToggle && !usingSaf && (
-                    <span className="setting-sub is-wrap">Must be under Pictures/ or DCIM/</span>
+                    <span className="setting-sub is-wrap">{mediaMoveShortHint}</span>
                   )}
                 </div>
                 <button type="button" className="m3-btn m3-btn-outlined" onClick={onPickDestination}>
