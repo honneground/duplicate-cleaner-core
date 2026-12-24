@@ -213,6 +213,7 @@ export function startAndroidSafScan(
   options: {
     include_subfolders: boolean;
     extensions: string[];
+    excluded_extensions: string[];
     include_hidden: boolean;
     min_size: number;
   }

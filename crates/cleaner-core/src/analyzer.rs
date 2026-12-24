@@ -27,6 +27,30 @@ pub trait FileAnalyzer: Send + Sync + 'static {
     /// Returns true if `path` matches the app's supported formats and active `allowed_extensions`.
     fn accepts_path(&self, path: &Path, allowed_extensions: &[String]) -> bool;
 
+    /// Returns true if `path` matches active `allowed_extensions` and is not excluded by `excluded_extensions`.
+    /// When `allowed_extensions` is empty and `excluded_extensions` is non-empty, files without an
+    /// extension or with an extension not listed in `excluded_extensions` are accepted.
+    fn accepts_file(
+        &self,
+        path: &Path,
+        allowed_extensions: &[String],
+        excluded_extensions: &[String],
+    ) -> bool {
+        if !allowed_extensions.is_empty() || excluded_extensions.is_empty() {
+            return self.accepts_path(path, allowed_extensions);
+        }
+        if !self.accepts_path(path, &[]) {
+            return false;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return true;
+        };
+        let lower = ext.to_ascii_lowercase();
+        !excluded_extensions
+            .iter()
+            .any(|blocked| blocked.eq_ignore_ascii_case(&lower))
+    }
+
     /// Returns true if `path` should be counted in the Android/custom folder browser listing.
     fn counts_in_directory_listing(&self, path: &Path) -> bool {
         self.accepts_path(path, &[])
@@ -40,6 +64,11 @@ pub trait FileAnalyzer: Send + Sync + 'static {
     /// Whether 0-byte files should be skipped in exact-file mode.
     fn skips_empty_files(&self) -> bool {
         true
+    }
+
+    /// Whether hardlinks pointing to the same physical file should be excluded from duplicate groups.
+    fn exclude_hardlinks(&self) -> bool {
+        false
     }
 
     /// Analyze a single file when `pre_buckets_by_size(mode)` is false (e.g., decoded image pixels).
@@ -115,6 +144,10 @@ impl FileAnalyzer for DefaultExactFileAnalyzer {
     }
 
     fn pre_buckets_by_size(&self, _mode: ScanMode) -> bool {
+        true
+    }
+
+    fn exclude_hardlinks(&self) -> bool {
         true
     }
 }

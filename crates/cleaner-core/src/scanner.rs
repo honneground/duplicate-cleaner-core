@@ -31,6 +31,8 @@ pub struct ScanOptions {
     #[serde(default)]
     pub extensions: Vec<String>,
     #[serde(default)]
+    pub excluded_extensions: Vec<String>,
+    #[serde(default)]
     pub mode: ScanMode,
     #[serde(default)]
     pub include_hidden: bool,
@@ -43,6 +45,7 @@ impl Default for ScanOptions {
         Self {
             include_subfolders: true,
             extensions: Vec::new(),
+            excluded_extensions: Vec::new(),
             mode: ScanMode::Standard,
             include_hidden: false,
             min_size: 0,
@@ -195,6 +198,74 @@ pub fn validate_roots(roots: &[RootFolder]) -> Result<Vec<RootFolder>> {
         });
     }
     Ok(canonical)
+}
+
+/// Returns a stable `(volume, file_id)` tuple for detecting hardlinks to the same physical file.
+pub fn physical_file_id(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).ok()?;
+        let dev = meta.dev();
+        let ino = meta.ino();
+        if ino == 0 {
+            None
+        } else {
+            Some((dev, ino))
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        struct FileTime {
+            dw_low_date_time: u32,
+            dw_high_date_time: u32,
+        }
+
+        #[repr(C)]
+        struct ByHandleFileInformation {
+            dw_file_attributes: u32,
+            ft_creation_time: FileTime,
+            ft_last_access_time: FileTime,
+            ft_last_write_time: FileTime,
+            dw_volume_serial_number: u32,
+            n_file_size_high: u32,
+            n_file_size_low: u32,
+            n_number_of_links: u32,
+            n_file_index_high: u32,
+            n_file_index_low: u32,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandle(
+                h_file: *mut c_void,
+                lp_file_information: *mut ByHandleFileInformation,
+            ) -> i32;
+        }
+
+        let file = File::open(path).ok()?;
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+        if ok == 0 {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        let index = ((info.n_file_index_high as u64) << 32) | (info.n_file_index_low as u64);
+        if info.dw_volume_serial_number == 0 && index == 0 {
+            None
+        } else {
+            Some((info.dw_volume_serial_number as u64, index))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 pub fn verify_file_item(item: &FileItem) -> Result<()> {
@@ -438,7 +509,7 @@ pub fn scan_folders(
                 continue;
             }
             let path = entry.path();
-            if !analyzer.accepts_path(path, &options.extensions) {
+            if !analyzer.accepts_file(path, &options.extensions, &options.excluded_extensions) {
                 continue;
             }
             let need_size = exact_file || options.min_size > 0;
@@ -596,6 +667,14 @@ pub fn scan_folders(
             }
         }
 
+        if analyzer.exclude_hardlinks() {
+            let mut seen_phys = std::collections::HashSet::new();
+            verified.retain(|item| match physical_file_id(&item.path) {
+                Some(pid) => seen_phys.insert(pid),
+                None => true,
+            });
+        }
+
         if bucket_valid(&verified, compare_mode, |p| p.protected) {
             if exact_file {
                 for item in &mut verified {
@@ -726,5 +805,65 @@ mod tests {
         );
         assert_eq!(all.report.count, 4);
         assert_eq!(all.report.groups[0].len(), 4);
+    }
+
+    #[test]
+    fn excludes_hardlinks_pointing_to_same_physical_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_hl_only = dir.path().join("hl_only");
+        let root_mixed = dir.path().join("mixed");
+        fs::create_dir_all(&root_hl_only).unwrap();
+        fs::create_dir_all(&root_mixed).unwrap();
+
+        let payload = b"shared physical file content 1234567890";
+        let a = root_hl_only.join("a.bin");
+        let b = root_hl_only.join("b.bin");
+        fs::write(&a, payload).unwrap();
+        fs::hard_link(&a, &b).unwrap();
+
+        let only_hl = run_exact_scan(root_hl_only, ScanOptions::default());
+        assert_eq!(only_hl.report.count, 2);
+        assert!(only_hl.report.groups.is_empty(), "hardlink pair must not appear as duplicate group");
+
+        let x = root_mixed.join("x.bin");
+        let y = root_mixed.join("y.bin");
+        let z = root_mixed.join("z.bin");
+        fs::write(&x, payload).unwrap();
+        fs::hard_link(&x, &y).unwrap();
+        fs::write(&z, payload).unwrap();
+
+        let mixed = run_exact_scan(root_mixed, ScanOptions::default());
+        assert_eq!(mixed.report.count, 3);
+        assert_eq!(mixed.report.groups.len(), 1);
+        assert_eq!(mixed.report.groups[0].len(), 2, "only one hardlink path plus real copy should remain");
+        assert!(mixed.report.groups[0].iter().any(|f| f.name == "z.bin"));
+    }
+
+    #[test]
+    fn excluded_extensions_filters_unchecked_categories_while_keeping_other_and_extensionless() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cats");
+        fs::create_dir_all(&root).unwrap();
+
+        let payload = b"category filter test content 9876543210";
+        fs::write(root.join("pic1.JPG"), payload).unwrap();
+        fs::write(root.join("pic2.jpg"), payload).unwrap();
+        fs::write(root.join("disk1.iso"), payload).unwrap();
+        fs::write(root.join("disk2.iso"), payload).unwrap();
+        fs::write(root.join("raw1"), payload).unwrap();
+        fs::write(root.join("raw2"), payload).unwrap();
+
+        let session = run_exact_scan(
+            root,
+            ScanOptions {
+                extensions: Vec::new(),
+                excluded_extensions: vec!["jpg".to_string()],
+                ..ScanOptions::default()
+            },
+        );
+        assert_eq!(session.report.count, 4);
+        assert_eq!(session.report.groups.len(), 1);
+        assert_eq!(session.report.groups[0].len(), 4);
+        assert!(session.report.groups[0].iter().all(|f| !f.name.to_lowercase().ends_with(".jpg")));
     }
 }

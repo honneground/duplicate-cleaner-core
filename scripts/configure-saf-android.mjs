@@ -500,6 +500,12 @@ class MainActivity : TauriActivity() {
           val e = extArr.optString(i, "").lowercase()
           if (e.isNotEmpty()) allowedExt.add(e)
         }
+        val exclArr = opts.optJSONArray("excluded_extensions") ?: JSONArray()
+        val excludedExt = HashSet<String>()
+        for (i in 0 until exclArr.length()) {
+          val e = exclArr.optString(i, "").lowercase()
+          if (e.isNotEmpty()) excludedExt.add(e)
+        }
         val allowAll = allowedExt.isEmpty()
 
         val rootUris = ArrayList<String>()
@@ -548,9 +554,11 @@ class MainActivity : TauriActivity() {
                   }
                   continue
                 }
+                val ext = fileExtension(name)
                 if (!allowAll) {
-                  val ext = fileExtension(name)
                   if (ext.isEmpty() || !allowedExt.contains(ext)) continue
+                } else if (excludedExt.isNotEmpty() && ext.isNotEmpty() && excludedExt.contains(ext)) {
+                  continue
                 }
                 if (size <= 0L || size < minSize) continue
                 val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId)

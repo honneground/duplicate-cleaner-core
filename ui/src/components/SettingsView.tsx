@@ -236,18 +236,6 @@ export function SettingsView({
   }
 
   function toggleFormat(id: string) {
-    if (config.formatFilterMode === "categories_with_all") {
-      if (id === "__all__") {
-        update("enabledFormats", []);
-        return;
-      }
-      const exists = settings.enabledFormats.includes(id);
-      const next = exists
-        ? settings.enabledFormats.filter((x) => x !== id)
-        : [...settings.enabledFormats, id];
-      update("enabledFormats", next);
-      return;
-    }
     const exists = settings.enabledFormats.includes(id);
     if (exists && settings.enabledFormats.length === 1) return;
     const next = exists
@@ -255,9 +243,6 @@ export function SettingsView({
       : [...settings.enabledFormats, id];
     update("enabledFormats", next);
   }
-
-  const allCategoriesActive =
-    config.formatFilterMode === "categories_with_all" && settings.enabledFormats.length === 0;
 
   return (
     <div className="view">
@@ -399,17 +384,6 @@ export function SettingsView({
               </button>
             </div>
             <div className="filter-chips" role="group" aria-label={`Enabled ${config.formatFilterTitle.toLowerCase()}`}>
-              {config.formatFilterMode === "categories_with_all" && (
-                <button
-                  type="button"
-                  className={`m3-filter-chip ${allCategoriesActive ? "is-selected" : ""}`}
-                  aria-pressed={allCategoriesActive}
-                  onClick={() => toggleFormat("__all__")}
-                >
-                  {allCategoriesActive && <CheckIcon className="chip-glyph" />}
-                  All
-                </button>
-              )}
               {config.formatGroups.map((group) => {
                 const active = settings.enabledFormats.includes(group.id);
                 return (
@@ -807,7 +781,9 @@ export function SettingsView({
                 <div className="format-help-row">
                   <span className="m3-tag">{fmt.label}</span>
                   <code className="format-ext-list">
-                    {fmt.extensions.map((e) => `.${e}`).join(", ")}
+                    {fmt.extensions.length > 0
+                      ? fmt.extensions.map((e) => `.${e}`).join(", ")
+                      : "All other extensions & extensionless files"}
                   </code>
                 </div>
                 <p>{fmt.description}</p>

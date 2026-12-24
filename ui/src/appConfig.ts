@@ -34,7 +34,7 @@ export type CleanerAppConfig = {
   exactFileDescriptionNative: string;
   exactFileDescriptionWeb: string;
   standardDescription?: string;
-  formatFilterMode: "formats" | "categories_with_all";
+  formatFilterMode: "formats" | "categories_with_other";
   formatFilterTitle: string;
   formatHelpTitle: string;
   formatHelpNote: string;
@@ -57,7 +57,6 @@ export type CleanerAppConfig = {
 
 export const DEFAULT_MIN_SIZE_OPTIONS: MinSizeOption[] = [
   { label: "Any (> 0 B)", value: 0 },
-  { label: "≥ 1 KB", value: 1024 },
   { label: "≥ 100 KB", value: 100 * 1024 },
   { label: "≥ 1 MB", value: 1024 * 1024 },
   { label: "≥ 10 MB", value: 10 * 1024 * 1024 },

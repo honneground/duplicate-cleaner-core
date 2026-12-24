@@ -442,9 +442,17 @@ export function clearWebSession(): void {
   currentSession = null;
 }
 
-function acceptsFile(name: string, allowed: Set<string>, allowAll: boolean): boolean {
-  if (allowAll) return true;
+function acceptsFile(
+  name: string,
+  allowed: Set<string>,
+  excluded: Set<string>,
+  allowAll: boolean
+): boolean {
   const ext = getFileExtension(name);
+  if (allowAll) {
+    if (excluded.size === 0 || ext.length === 0) return true;
+    return !excluded.has(ext);
+  }
   return ext.length > 0 && allowed.has(ext);
 }
 
@@ -649,6 +657,7 @@ export async function scanWebFolders(
   options: {
     include_subfolders: boolean;
     extensions: string[];
+    excluded_extensions?: string[];
     mode: ScanMode;
     include_hidden: boolean;
     min_size?: number;
@@ -667,6 +676,7 @@ export async function scanWebFolders(
   const allowAll = Boolean(options.exact_file_only && options.extensions.length === 0);
   const minSize = options.min_size ?? 0;
   const allowed = new Set(options.extensions.map((e) => e.toLowerCase()));
+  const excluded = new Set((options.excluded_extensions ?? []).map((e) => e.toLowerCase()));
   const supportsThumbs = options.supports_visual_thumbnails ?? true;
   const findingLabel = options.finding_label ?? (supportsThumbs ? "Finding images" : "Finding files");
   const errors: string[] = [];
@@ -696,7 +706,7 @@ export async function scanWebFolders(
             }
             continue;
           }
-          if (!acceptsFile(entry.name, allowed, allowAll)) continue;
+          if (!acceptsFile(entry.name, allowed, excluded, allowAll)) continue;
           try {
             const fh = entry as WebFileSystemFileHandle;
             const file = await fh.getFile();
@@ -730,7 +740,7 @@ export async function scanWebFolders(
         const segments = rel.split("/").filter(Boolean);
         if (!options.include_hidden && segments.slice(1).some(isHiddenName)) continue;
         if (!options.include_subfolders && segments.length > 2) continue;
-        if (!acceptsFile(file.name, allowed, allowAll)) continue;
+        if (!acceptsFile(file.name, allowed, excluded, allowAll)) continue;
         if (exactFile && file.size === 0) continue;
         if (minSize > 0 && file.size < minSize) continue;
         discovered.push({

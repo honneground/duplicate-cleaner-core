@@ -19,7 +19,7 @@ export type AppSettings = {
   scanMode: ScanMode;
   includeSubfolders: boolean;
   includeHidden: boolean;
-  /** In `categories_with_all` mode, empty array means "All files". */
+  /** Selected format/category group IDs (defaults to all groups enabled). */
   enabledFormats: string[];
   minFileSize: number;
 };
@@ -41,10 +41,7 @@ export function createDefaultSettings(config: CleanerAppConfig): AppSettings {
     scanMode: "standard",
     includeSubfolders: true,
     includeHidden: false,
-    enabledFormats:
-      config.formatFilterMode === "categories_with_all"
-        ? []
-        : config.formatGroups.map((g) => g.id),
+    enabledFormats: config.formatGroups.map((g) => g.id),
     minFileSize: 0,
   };
 }
@@ -88,7 +85,7 @@ export function loadSettings(config: CleanerAppConfig): AppSettings {
       }
     }
 
-    if (config.formatFilterMode === "formats" && enabled.length === 0) {
+    if (enabled.length === 0) {
       enabled = defaults.enabledFormats;
     }
 
@@ -173,9 +170,6 @@ export function saveSettings(config: CleanerAppConfig, settings: AppSettings): v
 }
 
 export function expandEnabledExtensions(config: CleanerAppConfig, enabledIds: string[]): string[] {
-  if (config.formatFilterMode === "categories_with_all" && enabledIds.length === 0) {
-    return [];
-  }
   const out: string[] = [];
   for (const group of config.formatGroups) {
     if (enabledIds.includes(group.id)) {
@@ -183,4 +177,38 @@ export function expandEnabledExtensions(config: CleanerAppConfig, enabledIds: st
     }
   }
   return out;
+}
+
+export function resolveExtensionFilters(
+  config: CleanerAppConfig,
+  enabledIds: string[]
+): { extensions: string[]; excluded_extensions: string[] } {
+  if (config.formatFilterMode !== "categories_with_other") {
+    return {
+      extensions: expandEnabledExtensions(config, enabledIds),
+      excluded_extensions: [],
+    };
+  }
+  const active = new Set(enabledIds);
+  const allGroups = config.formatGroups;
+  const allSelected = allGroups.every((g) => active.has(g.id));
+  if (allSelected) {
+    return { extensions: [], excluded_extensions: [] };
+  }
+  if (active.has("other")) {
+    const excluded: string[] = [];
+    for (const group of allGroups) {
+      if (group.id !== "other" && !active.has(group.id)) {
+        excluded.push(...group.extensions);
+      }
+    }
+    return { extensions: [], excluded_extensions: excluded };
+  }
+  const included: string[] = [];
+  for (const group of allGroups) {
+    if (group.id !== "other" && active.has(group.id)) {
+      included.push(...group.extensions);
+    }
+  }
+  return { extensions: included, excluded_extensions: [] };
 }

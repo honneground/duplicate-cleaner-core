@@ -14,8 +14,8 @@ import { SettingsView } from "./components/SettingsView.tsx";
 import { Switch } from "./components/Switch.tsx";
 import { byName, pick, type KeepRuleConfig, type Photo } from "./rules.ts";
 import {
-  expandEnabledExtensions,
   loadSettings,
+  resolveExtensionFilters,
   saveSettings,
   type AppSettings,
   type CleanupMode,
@@ -492,9 +492,11 @@ export function App({ config }: { config: CleanerAppConfig }) {
     webCancelledRef.current = false;
     setProgress({ phase: config.findingPhaseLabel, done: 0, total: 0 });
     try {
+      const filters = resolveExtensionFilters(config, settings.enabledFormats);
       const options = {
         include_subfolders: settings.includeSubfolders,
-        extensions: expandEnabledExtensions(config, settings.enabledFormats),
+        extensions: filters.extensions,
+        excluded_extensions: filters.excluded_extensions,
         mode: config.scanModes === "exact_file_only" ? ("standard" as const) : settings.scanMode,
         include_hidden: settings.includeHidden,
         min_size: config.supportsMinSizeFilter ? settings.minFileSize : 0,
@@ -515,6 +517,7 @@ export function App({ config }: { config: CleanerAppConfig }) {
           ? await startAndroidSafScan(roots, {
               include_subfolders: options.include_subfolders,
               extensions: options.extensions,
+              excluded_extensions: options.excluded_extensions,
               include_hidden: options.include_hidden,
               min_size: options.min_size,
             })
