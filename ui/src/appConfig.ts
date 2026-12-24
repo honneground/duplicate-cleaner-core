@@ -1,0 +1,65 @@
+import type { ComponentType } from "react";
+
+export type FormatGroup = {
+  id: string;
+  label: string;
+  extensions: string[];
+  description: string;
+};
+
+export type MinSizeOption = {
+  label: string;
+  value: number;
+};
+
+export type AndroidStorageMode = "media_images" | "saf";
+
+export type CleanerAppConfig = {
+  appName: string;
+  appVersion: string;
+  slug: string;
+  repoSlug: string;
+  storagePrefix: string;
+  defaultSeedColor: string;
+  defaultLightBgHex: string;
+  defaultDarkBgHex: string;
+  itemNounSingular: string;
+  itemNounPlural: string;
+  findingPhaseLabel: string;
+  webMobileBannerMessage: string;
+  webReadOnlyBannerMessage: string;
+  androidPermissionBannerMessage: string;
+  androidStorageMode: AndroidStorageMode;
+  scanModes: "standard_and_fast" | "exact_file_only";
+  exactFileDescriptionNative: string;
+  exactFileDescriptionWeb: string;
+  standardDescription?: string;
+  formatFilterMode: "formats" | "categories_with_all";
+  formatFilterTitle: string;
+  formatHelpTitle: string;
+  formatHelpNote: string;
+  formatGroups: FormatGroup[];
+  legacyDefaultFormatIds?: string[];
+  newV3FormatIds?: string[];
+  supportsMinSizeFilter: boolean;
+  minSizeOptions?: MinSizeOption[];
+  supportsVisualThumbnails: boolean;
+  compareLibraryDescription: string;
+  compareTargetDescription: string;
+  desktopInstallSubtitleWindows: string;
+  desktopInstallSubtitleLinux: string;
+  defaultOs?: string;
+  defaultArch?: string;
+  defaultInstallKind?: string;
+  AppMark: ComponentType<{ className?: string }>;
+  HeroArt: ComponentType<{ compare: boolean }>;
+};
+
+export const DEFAULT_MIN_SIZE_OPTIONS: MinSizeOption[] = [
+  { label: "Any (> 0 B)", value: 0 },
+  { label: "≥ 1 KB", value: 1024 },
+  { label: "≥ 100 KB", value: 100 * 1024 },
+  { label: "≥ 1 MB", value: 1024 * 1024 },
+  { label: "≥ 10 MB", value: 10 * 1024 * 1024 },
+  { label: "≥ 100 MB", value: 100 * 1024 * 1024 },
+];

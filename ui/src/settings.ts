@@ -1,0 +1,186 @@
+import type { CleanerAppConfig } from "./appConfig.ts";
+import { DEFAULT_KEEP_RULE, normalizeKeepRule, type KeepRuleConfig } from "./rules.ts";
+import type { ThemeMode } from "./theme.ts";
+
+export type CleanupMode = "trash" | "permanent" | "folder";
+export type ScanMode = "standard" | "fast";
+
+export type AppSettings = {
+  schemaVersion?: number;
+  themeMode: ThemeMode;
+  seedColor: string;
+  defaultKeepRule: KeepRuleConfig;
+  defaultCleanupMode: CleanupMode;
+  defaultDestination: string | null;
+  androidUseSafMove: boolean;
+  androidSafTreeUri: string | null;
+  androidSafTreeLabel: string | null;
+  defaultPruneEmpty: boolean;
+  scanMode: ScanMode;
+  includeSubfolders: boolean;
+  includeHidden: boolean;
+  /** In `categories_with_all` mode, empty array means "All files". */
+  enabledFormats: string[];
+  minFileSize: number;
+};
+
+const SCHEMA_VERSION = 3;
+
+export function createDefaultSettings(config: CleanerAppConfig): AppSettings {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    themeMode: "system",
+    seedColor: config.defaultSeedColor,
+    defaultKeepRule: { manual: false, criteria: [...DEFAULT_KEEP_RULE.criteria] },
+    defaultCleanupMode: "trash",
+    defaultDestination: null,
+    androidUseSafMove: false,
+    androidSafTreeUri: null,
+    androidSafTreeLabel: null,
+    defaultPruneEmpty: false,
+    scanMode: "standard",
+    includeSubfolders: true,
+    includeHidden: false,
+    enabledFormats:
+      config.formatFilterMode === "categories_with_all"
+        ? []
+        : config.formatGroups.map((g) => g.id),
+    minFileSize: 0,
+  };
+}
+
+function storageKeysFor(config: CleanerAppConfig): { current: string; legacy: string } {
+  return {
+    current: `${config.storagePrefix}.settings.v2`,
+    legacy: `${config.storagePrefix}.settings.v1`,
+  };
+}
+
+export function loadSettings(config: CleanerAppConfig): AppSettings {
+  const defaults = createDefaultSettings(config);
+  const { current, legacy } = storageKeysFor(config);
+  try {
+    const raw = window.localStorage.getItem(current);
+    const legacyRaw = !raw ? window.localStorage.getItem(legacy) : null;
+    const source = raw ?? legacyRaw;
+    if (!source) return defaults;
+
+    const parsed = JSON.parse(source) as Partial<AppSettings> & { defaultRule?: number };
+    const storedVersion = typeof parsed.schemaVersion === "number" ? parsed.schemaVersion : 2;
+    const validIds = new Set(config.formatGroups.map((g) => g.id));
+
+    let enabled: string[] = Array.isArray(parsed.enabledFormats)
+      ? parsed.enabledFormats.filter((id) => validIds.has(id))
+      : defaults.enabledFormats;
+
+    const needsV3Migration = storedVersion < SCHEMA_VERSION;
+    if (
+      needsV3Migration &&
+      config.formatFilterMode === "formats" &&
+      config.legacyDefaultFormatIds?.length &&
+      config.newV3FormatIds?.length &&
+      Array.isArray(parsed.enabledFormats)
+    ) {
+      const hasAllPrevDefaults = config.legacyDefaultFormatIds.every((id) => enabled.includes(id));
+      if (hasAllPrevDefaults) {
+        const merged = new Set([...enabled, ...config.newV3FormatIds]);
+        enabled = config.formatGroups.map((g) => g.id).filter((id) => merged.has(id));
+      }
+    }
+
+    if (config.formatFilterMode === "formats" && enabled.length === 0) {
+      enabled = defaults.enabledFormats;
+    }
+
+    const seedColor =
+      typeof parsed.seedColor === "string" && /^#[0-9a-f]{6}$/i.test(parsed.seedColor)
+        ? legacyRaw && parsed.seedColor.toLowerCase() === "#50607a"
+          ? defaults.seedColor
+          : parsed.seedColor
+        : defaults.seedColor;
+
+    const defaultDestination =
+      typeof parsed.defaultDestination === "string" && parsed.defaultDestination.trim()
+        ? parsed.defaultDestination
+        : null;
+
+    const defaultCleanupMode: CleanupMode =
+      parsed.defaultCleanupMode === "trash" ||
+      parsed.defaultCleanupMode === "permanent" ||
+      parsed.defaultCleanupMode === "folder"
+        ? parsed.defaultCleanupMode
+        : defaultDestination
+          ? "folder"
+          : "trash";
+
+    const result: AppSettings = {
+      schemaVersion: SCHEMA_VERSION,
+      themeMode:
+        parsed.themeMode === "light" || parsed.themeMode === "dark" || parsed.themeMode === "system"
+          ? parsed.themeMode
+          : defaults.themeMode,
+      seedColor,
+      defaultKeepRule: normalizeKeepRule(parsed.defaultKeepRule ?? parsed.defaultRule),
+      defaultCleanupMode,
+      defaultDestination,
+      androidUseSafMove: Boolean(parsed.androidUseSafMove),
+      androidSafTreeUri:
+        typeof parsed.androidSafTreeUri === "string" && parsed.androidSafTreeUri.trim()
+          ? parsed.androidSafTreeUri
+          : null,
+      androidSafTreeLabel:
+        typeof parsed.androidSafTreeLabel === "string" && parsed.androidSafTreeLabel.trim()
+          ? parsed.androidSafTreeLabel
+          : null,
+      defaultPruneEmpty: Boolean(parsed.defaultPruneEmpty),
+      scanMode:
+        config.scanModes === "exact_file_only"
+          ? "standard"
+          : parsed.scanMode === "fast"
+            ? "fast"
+            : "standard",
+      includeSubfolders:
+        typeof parsed.includeSubfolders === "boolean"
+          ? parsed.includeSubfolders
+          : defaults.includeSubfolders,
+      includeHidden: Boolean(parsed.includeHidden),
+      enabledFormats: enabled,
+      minFileSize:
+        typeof parsed.minFileSize === "number" && Number.isFinite(parsed.minFileSize) && parsed.minFileSize >= 0
+          ? Math.floor(parsed.minFileSize)
+          : 0,
+    };
+
+    if (legacyRaw || needsV3Migration) {
+      saveSettings(config, result);
+    }
+    return result;
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveSettings(config: CleanerAppConfig, settings: AppSettings): void {
+  const { current } = storageKeysFor(config);
+  try {
+    window.localStorage.setItem(
+      current,
+      JSON.stringify({ ...settings, schemaVersion: SCHEMA_VERSION })
+    );
+  } catch {
+    // Ignore storage quota or private mode failures.
+  }
+}
+
+export function expandEnabledExtensions(config: CleanerAppConfig, enabledIds: string[]): string[] {
+  if (config.formatFilterMode === "categories_with_all" && enabledIds.length === 0) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const group of config.formatGroups) {
+    if (enabledIds.includes(group.id)) {
+      out.push(...group.extensions);
+    }
+  }
+  return out;
+}

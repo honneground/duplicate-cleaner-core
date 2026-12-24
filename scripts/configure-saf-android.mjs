@@ -1,0 +1,1180 @@
+import fs from "node:fs";
+import path from "node:path";
+
+function findFile(dir, filename) {
+  if (!fs.existsSync(dir)) return null;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const found = findFile(full, filename);
+      if (found) return found;
+    } else if (entry.name === filename) {
+      return full;
+    }
+  }
+  return null;
+}
+
+function copyAdaptiveIcons(resRoot, iconSrcRoot) {
+  const staleBaseNames = new Set([
+    "ic_launcher_foreground",
+    "ic_launcher_monochrome",
+    "ic_launcher_background",
+  ]);
+
+  if (fs.existsSync(resRoot)) {
+    for (const dirEntry of fs.readdirSync(resRoot, { withFileTypes: true })) {
+      if (!dirEntry.isDirectory()) continue;
+      const subDir = path.join(resRoot, dirEntry.name);
+      for (const fileEntry of fs.readdirSync(subDir, { withFileTypes: true })) {
+        if (!fileEntry.isFile()) continue;
+        const base = path.parse(fileEntry.name).name;
+        if (staleBaseNames.has(base)) {
+          fs.rmSync(path.join(subDir, fileEntry.name), { force: true });
+        }
+        if (
+          dirEntry.name === "mipmap-anydpi-v26" &&
+          (base === "ic_launcher" || base === "ic_launcher_round")
+        ) {
+          fs.rmSync(path.join(subDir, fileEntry.name), { force: true });
+        }
+      }
+    }
+  }
+
+  const assetsToCopy = [
+    "values/ic_launcher_background.xml",
+    "drawable/ic_launcher_foreground.xml",
+    "drawable/ic_launcher_monochrome.xml",
+    "mipmap-anydpi-v26/ic_launcher.xml",
+    "mipmap-anydpi-v26/ic_launcher_round.xml",
+  ];
+  for (const density of ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"]) {
+    assetsToCopy.push(`mipmap-${density}/ic_launcher.png`);
+    assetsToCopy.push(`mipmap-${density}/ic_launcher_round.png`);
+  }
+
+  for (const relPath of assetsToCopy) {
+    const src = path.join(iconSrcRoot, relPath);
+    const dst = path.join(resRoot, relPath);
+    if (!fs.existsSync(src)) {
+      console.error(`Missing Android icon asset: ${src}`);
+      process.exit(1);
+    }
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(src, dst);
+  }
+  console.log(`Copied ${assetsToCopy.length} adaptive launcher icon assets into ${resRoot}.`);
+}
+
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function configureSafAndroid({ appName, slug, repoSlug, defaultLightBg, defaultDarkBg }) {
+  const androidMain = path.resolve(
+    process.cwd(),
+    "src-tauri",
+    "gen",
+    "android",
+    "app",
+    "src",
+    "main"
+  );
+  const manifestPath = path.join(androidMain, "AndroidManifest.xml");
+  const javaRoot = path.join(androidMain, "java");
+  const resRoot = path.join(androidMain, "res");
+  const iconSrcRoot = path.resolve(process.cwd(), "src-tauri", "icons", "android");
+
+  if (!fs.existsSync(manifestPath)) {
+    console.error(`AndroidManifest.xml not found at ${manifestPath}`);
+    process.exit(1);
+  }
+
+  // 1. Minimal permissions ONLY: INTERNET + REQUEST_INSTALL_PACKAGES (zero storage permissions).
+  let xml = fs.readFileSync(manifestPath, "utf8");
+  for (const perm of [
+    "MANAGE_EXTERNAL_STORAGE",
+    "READ_EXTERNAL_STORAGE",
+    "WRITE_EXTERNAL_STORAGE",
+    "READ_MEDIA_IMAGES",
+    "READ_MEDIA_VIDEO",
+    "READ_MEDIA_AUDIO",
+  ]) {
+    xml = xml.replace(
+      new RegExp(`\\s*<uses-permission\\s+android:name="android\\.permission\\.${perm}"[^>]*/>`, "g"),
+      ""
+    );
+  }
+
+  const permissions = [
+    '    <uses-permission android:name="android.permission.INTERNET" />',
+    '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />',
+  ];
+  const missing = permissions.filter((line) => {
+    const m = line.match(/android:name="([^"]+)"/);
+    return m && !xml.includes(`android:name="${m[1]}"`);
+  });
+  if (missing.length > 0) {
+    const idx = xml.indexOf("<application");
+    if (idx === -1) {
+      console.error("Could not find <application tag in AndroidManifest.xml");
+      process.exit(1);
+    }
+    xml = `${xml.slice(0, idx)}${missing.join("\n")}\n\n${xml.slice(idx)}`;
+  }
+
+  // FileProvider for verified in-app APK updates (reuse existing provider if present).
+  let fileProviderAuthorityExpr = '"$packageName.fileprovider"';
+  const fpRegex = /<provider\b[\s\S]*?android:name="androidx\.core\.content\.FileProvider"[\s\S]*?<\/provider>/;
+  const existingFpMatch = xml.match(fpRegex);
+  if (existingFpMatch) {
+    const fpBlock = existingFpMatch[0];
+    const authMatch = fpBlock.match(/android:authorities="([^"]+)"/);
+    if (authMatch) {
+      const rawAuth = authMatch[1];
+      fileProviderAuthorityExpr = rawAuth.includes("${applicationId}")
+        ? `"${rawAuth.replace(/\$\{applicationId\}/g, "$packageName")}"`
+        : `"${rawAuth}"`;
+    }
+    const resMatch = fpBlock.match(/android:resource="@xml\/([^"]+)"/);
+    const xmlName = resMatch ? resMatch[1] : "file_paths";
+    const fpXmlPath = path.join(resRoot, "xml", `${xmlName}.xml`);
+    if (fs.existsSync(fpXmlPath)) {
+      let fpXml = fs.readFileSync(fpXmlPath, "utf8");
+      if (!fpXml.includes('path="updates/"')) {
+        fpXml = fpXml.replace("</paths>", '    <cache-path name="dc_updates" path="updates/" />\n</paths>');
+        fs.writeFileSync(fpXmlPath, fpXml, "utf8");
+      }
+    } else {
+      fs.mkdirSync(path.dirname(fpXmlPath), { recursive: true });
+      fs.writeFileSync(
+        fpXmlPath,
+        '<?xml version="1.0" encoding="utf-8"?>\n<paths>\n    <cache-path name="dc_updates" path="updates/" />\n</paths>\n',
+        "utf8"
+      );
+    }
+  } else {
+    const fpXmlPath = path.join(resRoot, "xml", "dc_update_paths.xml");
+    fs.mkdirSync(path.dirname(fpXmlPath), { recursive: true });
+    fs.writeFileSync(
+      fpXmlPath,
+      '<?xml version="1.0" encoding="utf-8"?>\n<paths>\n    <cache-path name="dc_updates" path="updates/" />\n</paths>\n',
+      "utf8"
+    );
+    const providerSnippet = `        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="\${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/dc_update_paths" />
+        </provider>`;
+    xml = xml.replace("</application>", `${providerSnippet}\n    </application>`);
+  }
+
+  fs.writeFileSync(manifestPath, xml, "utf8");
+  console.log("Updated AndroidManifest.xml with SAF-only minimal permissions.");
+
+  // 2. Patch MainActivity.kt with SAF scanner/cleaner + theme/insets/back/updater bridge.
+  const mainActivityPath = findFile(javaRoot, "MainActivity.kt");
+  if (!mainActivityPath) {
+    console.error(`MainActivity.kt not found under ${javaRoot}`);
+    process.exit(1);
+  }
+  const originalKt = fs.readFileSync(mainActivityPath, "utf8");
+  const pkgMatch = originalKt.match(/^\s*package\s+([^\r\n]+)/m);
+  if (!pkgMatch) {
+    console.error(`Could not detect package declaration in ${mainActivityPath}`);
+    process.exit(1);
+  }
+  const pkgName = pkgMatch[1].trim();
+  const escapedSlug = escapeRegex(slug);
+
+  const mainActivityKt = `package ${pkgName}
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.DocumentsContract
+import android.provider.Settings
+import android.view.View
+import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
+import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+class MainActivity : TauriActivity() {
+  override val handleBackNavigation: Boolean = false
+
+  private data class SafEntry(
+    val id: Int,
+    val docUri: Uri,
+    val treeUri: Uri,
+    val docId: String,
+    val parentDocIds: List<String>,
+    val name: String,
+    val displayPath: String,
+    val rank: Int,
+    val isProtected: Boolean,
+    val size: Long,
+    val lastModified: Long,
+    val sha256: String
+  )
+
+  private data class DiscoveredSafItem(
+    val docUri: Uri,
+    val treeUri: Uri,
+    val docId: String,
+    val parentDocIds: List<String>,
+    val name: String,
+    val displayPath: String,
+    val rank: Int,
+    val isProtected: Boolean,
+    val size: Long,
+    val lastModified: Long
+  )
+
+  private var webViewRef: WebView? = null
+  private lateinit var safTreeLauncher: ActivityResultLauncher<Intent>
+  private val cancelFlag = AtomicBoolean(false)
+  private val progDone = AtomicInteger(0)
+  private val progTotal = AtomicInteger(0)
+  private val progPhase = AtomicReference("")
+  private val nextId = AtomicInteger(1)
+  private val sessionEntries = ConcurrentHashMap<Int, SafEntry>()
+  @Volatile private var sessionGroups: List<List<SafEntry>> = emptyList()
+  @Volatile private var sessionRootTreeUris: List<String> = emptyList()
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+
+    safTreeLauncher = registerForActivityResult(
+      ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+      val treeUri = if (result.resultCode == Activity.RESULT_OK) result.data?.data else null
+      if (treeUri == null) {
+        emitSafFolderResult("", "", true)
+        return@registerForActivityResult
+      }
+      try {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        contentResolver.takePersistableUriPermission(treeUri, flags)
+      } catch (_: Exception) {
+      }
+      emitSafFolderResult(treeUri.toString(), describeSafTreeUri(treeUri), false)
+    }
+
+    WindowCompat.setDecorFitsSystemWindows(window, false)
+    @Suppress("DEPRECATION")
+    window.statusBarColor = Color.TRANSPARENT
+    @Suppress("DEPRECATION")
+    window.navigationBarColor = Color.TRANSPARENT
+
+    val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+    val isDark = nightMask == Configuration.UI_MODE_NIGHT_YES
+    applySystemBarStyle(if (isDark) "${defaultDarkBg}" else "${defaultLightBg}", isDark)
+
+    val content = findViewById<View>(android.R.id.content)
+    ViewCompat.setOnApplyWindowInsetsListener(content) { view, windowInsets ->
+      val bars = windowInsets.getInsets(
+        WindowInsetsCompat.Type.systemBars() or
+          WindowInsetsCompat.Type.displayCutout() or
+          WindowInsetsCompat.Type.ime()
+      )
+      view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+      WindowInsetsCompat.CONSUMED
+    }
+    ViewCompat.requestApplyInsets(content)
+
+    val backCallback = object : OnBackPressedCallback(true) {
+      override fun handleOnBackPressed() {
+        val wv = webViewRef
+        if (wv == null) {
+          isEnabled = false
+          onBackPressedDispatcher.onBackPressed()
+          isEnabled = true
+          return
+        }
+        wv.evaluateJavascript(
+          "(function(){ return window.__handleAndroidBack ? Boolean(window.__handleAndroidBack()) : false; })()"
+        ) { result ->
+          if (result != "true") {
+            isEnabled = false
+            onBackPressedDispatcher.onBackPressed()
+            isEnabled = true
+          }
+        }
+      }
+    }
+    onBackPressedDispatcher.addCallback(this, backCallback)
+  }
+
+  override fun onWebViewCreate(webView: WebView) {
+    super.onWebViewCreate(webView)
+    webViewRef = webView
+    webView.overScrollMode = View.OVER_SCROLL_NEVER
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      webView.defaultFocusHighlightEnabled = false
+    }
+    webView.addJavascriptInterface(SystemBarsBridge(), "AndroidSystemBars")
+  }
+
+  private fun dispatchCustomEvent(name: String, detailJson: String) {
+    runOnUiThread {
+      webViewRef?.evaluateJavascript(
+        "window.dispatchEvent(new CustomEvent('$name',{detail:$detailJson}));",
+        null
+      )
+    }
+  }
+
+  private fun emitSafFolderResult(uri: String, label: String, cancelled: Boolean) {
+    val payload = JSONObject()
+      .put("uri", uri)
+      .put("label", label)
+      .put("cancelled", cancelled)
+      .toString()
+    dispatchCustomEvent("android-saf-folder", payload)
+  }
+
+  private fun describeSafTreeUri(treeUri: Uri): String {
+    return try {
+      val docId = DocumentsContract.getTreeDocumentId(treeUri)
+      val clean = docId.substringAfter(':').trim('/')
+      if (clean.isEmpty()) docId.substringBefore(':').ifEmpty { "Folder" } else clean
+    } catch (_: Exception) {
+      treeUri.lastPathSegment ?: "Folder"
+    }
+  }
+
+  private fun launchSafFolderPicker() {
+    try {
+      val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+        addFlags(
+          Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+            Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+        )
+      }
+      safTreeLauncher.launch(intent)
+    } catch (_: Exception) {
+      emitSafFolderResult("", "", true)
+    }
+  }
+
+  private fun setProgress(phase: String, done: Int, total: Int) {
+    progPhase.set(phase)
+    progDone.set(done)
+    progTotal.set(total)
+  }
+
+  private fun sha256Hex(bytes: ByteArray): String {
+    val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+    val sb = StringBuilder(digest.size * 2)
+    for (b in digest) sb.append(String.format("%02x", b))
+    return sb.toString()
+  }
+
+  private fun quickSampleHash(docUri: Uri, size: Long): String {
+    val md = MessageDigest.getInstance("SHA-256")
+    val sizeBuf = ByteBuffer.allocate(8)
+    for (shift in 0 until 64 step 8) {
+      sizeBuf.put(((size ushr shift) and 0xFFL).toByte())
+    }
+    md.update(sizeBuf.array())
+
+    val sampleSize = 4096
+    val pfd = contentResolver.openFileDescriptor(docUri, "r")
+      ?: throw IllegalStateException("Cannot open file descriptor")
+    pfd.use {
+      FileInputStream(it.fileDescriptor).use { fis ->
+        val channel = fis.channel
+        val headBuf = ByteBuffer.allocate(sampleSize)
+        channel.position(0L)
+        while (headBuf.hasRemaining()) {
+          val n = channel.read(headBuf)
+          if (n <= 0) break
+        }
+        headBuf.flip()
+        val headBytes = ByteArray(headBuf.remaining())
+        headBuf.get(headBytes)
+        md.update(headBytes)
+
+        if (size > sampleSize * 2L) {
+          val tailBuf = ByteBuffer.allocate(sampleSize)
+          channel.position(size - sampleSize)
+          while (tailBuf.hasRemaining()) {
+            val n = channel.read(tailBuf)
+            if (n <= 0) break
+          }
+          tailBuf.flip()
+          val tailBytes = ByteArray(tailBuf.remaining())
+          tailBuf.get(tailBytes)
+          md.update(tailBytes)
+        }
+      }
+    }
+    val digest = md.digest()
+    val sb = StringBuilder(digest.size * 2)
+    for (b in digest) sb.append(String.format("%02x", b))
+    return sb.toString()
+  }
+
+  private fun streamSha256(docUri: Uri): Pair<String, Long> {
+    val md = MessageDigest.getInstance("SHA-256")
+    val buf = ByteArray(64 * 1024)
+    var total = 0L
+    val stream = contentResolver.openInputStream(docUri)
+      ?: throw IllegalStateException("Cannot open file")
+    stream.use { input ->
+      while (true) {
+        if (cancelFlag.get()) throw IllegalStateException("Scan cancelled")
+        val n = input.read(buf)
+        if (n <= 0) break
+        md.update(buf, 0, n)
+        total += n
+      }
+    }
+    val digest = md.digest()
+    val sb = StringBuilder(digest.size * 2)
+    for (b in digest) sb.append(String.format("%02x", b))
+    return Pair(sb.toString(), total)
+  }
+
+  private fun fileExtension(name: String): String {
+    val dot = name.lastIndexOf('.')
+    return if (dot > 0 && dot < name.length - 1) name.substring(dot + 1).lowercase() else ""
+  }
+
+  private fun bucketValid(items: List<Boolean>, compareMode: Boolean): Boolean {
+    if (items.size < 2) return false
+    if (!compareMode) return true
+    return items.any { it } && items.any { !it }
+  }
+
+  private fun runSafScan(rootsJson: String, optionsJson: String) {
+    Thread {
+      try {
+        cancelFlag.set(false)
+        sessionEntries.clear()
+        sessionGroups = emptyList()
+        setProgress("Finding files", 0, 0)
+
+        val rootsArr = JSONArray(rootsJson)
+        val opts = JSONObject(optionsJson)
+        val includeSubfolders = opts.optBoolean("include_subfolders", true)
+        val includeHidden = opts.optBoolean("include_hidden", false)
+        val minSize = opts.optLong("min_size", 0L).coerceAtLeast(0L)
+        val extArr = opts.optJSONArray("extensions") ?: JSONArray()
+        val allowedExt = HashSet<String>()
+        for (i in 0 until extArr.length()) {
+          val e = extArr.optString(i, "").lowercase()
+          if (e.isNotEmpty()) allowedExt.add(e)
+        }
+        val allowAll = allowedExt.isEmpty()
+
+        val rootUris = ArrayList<String>()
+        var compareMode = false
+        for (i in 0 until rootsArr.length()) {
+          val r = rootsArr.getJSONObject(i)
+          rootUris.add(r.getString("path"))
+          if (r.optBoolean("protected", false)) compareMode = true
+        }
+        sessionRootTreeUris = rootUris
+
+        val errors = JSONArray()
+        val discovered = ArrayList<DiscoveredSafItem>()
+        val projection = arrayOf(
+          DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+          DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+          DocumentsContract.Document.COLUMN_MIME_TYPE,
+          DocumentsContract.Document.COLUMN_SIZE,
+          DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        )
+
+        fun walkDir(
+          treeUri: Uri,
+          dirDocId: String,
+          relPrefix: String,
+          ancestors: List<String>,
+          rank: Int,
+          isProtected: Boolean
+        ) {
+          val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+          try {
+            contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+              while (cursor.moveToNext()) {
+                if (cancelFlag.get()) throw IllegalStateException("Scan cancelled")
+                val childDocId = cursor.getString(0) ?: continue
+                val name = cursor.getString(1) ?: continue
+                val mime = cursor.getString(2) ?: ""
+                val size = if (cursor.isNull(3)) 0L else cursor.getLong(3)
+                val lastMod = if (cursor.isNull(4)) 0L else cursor.getLong(4)
+
+                if (!includeHidden && name.startsWith(".")) continue
+                val relPath = if (relPrefix.isEmpty()) name else "$relPrefix/$name"
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                  if (includeSubfolders) {
+                    walkDir(treeUri, childDocId, relPath, ancestors + childDocId, rank, isProtected)
+                  }
+                  continue
+                }
+                if (!allowAll) {
+                  val ext = fileExtension(name)
+                  if (ext.isEmpty() || !allowedExt.contains(ext)) continue
+                }
+                if (size <= 0L || size < minSize) continue
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId)
+                discovered.add(
+                  DiscoveredSafItem(
+                    docUri = docUri,
+                    treeUri = treeUri,
+                    docId = childDocId,
+                    parentDocIds = ancestors,
+                    name = name,
+                    displayPath = relPath,
+                    rank = rank,
+                    isProtected = isProtected,
+                    size = size,
+                    lastModified = lastMod
+                  )
+                )
+                progDone.set(discovered.size)
+              }
+            }
+          } catch (e: IllegalStateException) {
+            if (e.message == "Scan cancelled") throw e
+            errors.put("$relPrefix — \${e.message ?: "Cannot read folder"}")
+          } catch (e: Exception) {
+            errors.put("$relPrefix — \${e.message ?: "Cannot read folder"}")
+          }
+        }
+
+        for (rank in 0 until rootsArr.length()) {
+          val r = rootsArr.getJSONObject(rank)
+          val treeUri = Uri.parse(r.getString("path"))
+          val isProt = r.optBoolean("protected", false)
+          val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+          val label = r.optString("label").ifEmpty { describeSafTreeUri(treeUri) }
+          walkDir(treeUri, rootDocId, label, emptyList(), rank, isProt)
+        }
+
+        // Stage 2: Size bucket -> 4 KiB head/tail quick sample (> 8 KiB)
+        val bySize = HashMap<Long, ArrayList<DiscoveredSafItem>>()
+        for (item in discovered) {
+          bySize.getOrPut(item.size) { ArrayList() }.add(item)
+        }
+        val sizeSurvivors = ArrayList<DiscoveredSafItem>()
+        for (bucket in bySize.values) {
+          if (bucketValid(bucket.map { it.isProtected }, compareMode)) {
+            sizeSurvivors.addAll(bucket)
+          }
+        }
+
+        val smallItems = sizeSurvivors.filter { it.size <= 8192L }
+        val largeItems = sizeSurvivors.filter { it.size > 8192L }
+        val hashCandidates = ArrayList<DiscoveredSafItem>(smallItems)
+
+        if (largeItems.isNotEmpty()) {
+          setProgress("Sampling candidates", 0, largeItems.size)
+          val byQuick = HashMap<String, ArrayList<DiscoveredSafItem>>()
+          for ((idx, item) in largeItems.withIndex()) {
+            if (cancelFlag.get()) throw IllegalStateException("Scan cancelled")
+            try {
+              val key = "\${item.size}:\${quickSampleHash(item.docUri, item.size)}"
+              byQuick.getOrPut(key) { ArrayList() }.add(item)
+            } catch (e: Exception) {
+              errors.put("\${item.displayPath} — \${e.message ?: "Read failed"}")
+            }
+            progDone.set(idx + 1)
+          }
+          for (bucket in byQuick.values) {
+            if (bucketValid(bucket.map { it.isProtected }, compareMode)) {
+              hashCandidates.addAll(bucket)
+            }
+          }
+        }
+
+        // Stage 3: Full streaming SHA-256
+        setProgress("Hashing files", 0, hashCandidates.size)
+        val byHash = HashMap<String, ArrayList<SafEntry>>()
+        for ((idx, item) in hashCandidates.withIndex()) {
+          if (cancelFlag.get()) throw IllegalStateException("Scan cancelled")
+          try {
+            val (hashHex, readSize) = streamSha256(item.docUri)
+            if (readSize != item.size) {
+              errors.put("\${item.displayPath} — File changed during scan")
+            } else {
+              val id = nextId.getAndIncrement()
+              val entry = SafEntry(
+                id = id,
+                docUri = item.docUri,
+                treeUri = item.treeUri,
+                docId = item.docId,
+                parentDocIds = item.parentDocIds,
+                name = item.name,
+                displayPath = item.displayPath,
+                rank = item.rank,
+                isProtected = item.isProtected,
+                size = item.size,
+                lastModified = item.lastModified,
+                sha256 = hashHex
+              )
+              sessionEntries[id] = entry
+              byHash.getOrPut(hashHex) { ArrayList() }.add(entry)
+            }
+          } catch (e: IllegalStateException) {
+            if (e.message == "Scan cancelled") throw e
+            errors.put("\${item.displayPath} — \${e.message ?: "Hash failed"}")
+          } catch (e: Exception) {
+            errors.put("\${item.displayPath} — \${e.message ?: "Hash failed"}")
+          }
+          progDone.set(idx + 1)
+        }
+
+        val groups = ArrayList<List<SafEntry>>()
+        val groupsJson = JSONArray()
+        for (bucket in byHash.values) {
+          if (!bucketValid(bucket.map { it.isProtected }, compareMode)) continue
+          groups.add(bucket)
+          val gArr = JSONArray()
+          for (e in bucket) {
+            gArr.put(
+              JSONObject()
+                .put("id", e.id)
+                .put("path", e.displayPath)
+                .put("name", e.name)
+                .put("rank", e.rank)
+                .put("protected", e.isProtected)
+                .put("size", e.size)
+                .put("modified", e.lastModified)
+                .put("created", e.lastModified)
+                .put("width", 0)
+                .put("height", 0)
+                .put("frames", 1)
+            )
+          }
+          groupsJson.put(gArr)
+        }
+        sessionGroups = groups
+
+        val report = JSONObject()
+          .put("count", discovered.size)
+          .put("errors", errors)
+          .put("groups", groupsJson)
+        val payload = JSONObject()
+          .put("ok", true)
+          .put("report", report)
+          .toString()
+        dispatchCustomEvent("android-saf-scan-done", payload)
+      } catch (e: Exception) {
+        val payload = JSONObject()
+          .put("ok", false)
+          .put("error", e.message ?: "Scan failed")
+          .toString()
+        dispatchCustomEvent("android-saf-scan-done", payload)
+      }
+    }.start()
+  }
+
+  private fun queryDocMeta(docUri: Uri): Pair<Long, Long>? {
+    val proj = arrayOf(
+      DocumentsContract.Document.COLUMN_SIZE,
+      DocumentsContract.Document.COLUMN_LAST_MODIFIED
+    )
+    return try {
+      contentResolver.query(docUri, proj, null, null, null)?.use { c ->
+        if (!c.moveToFirst()) return null
+        val size = if (c.isNull(0)) -1L else c.getLong(0)
+        val mod = if (c.isNull(1)) 0L else c.getLong(1)
+        Pair(size, mod)
+      }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun childExistsInTree(treeUri: Uri, parentDocId: String, name: String): Boolean {
+    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+    val proj = arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+    return try {
+      contentResolver.query(childrenUri, proj, null, null, null)?.use { c ->
+        while (c.moveToNext()) {
+          if (c.getString(0) == name) return true
+        }
+        false
+      } ?: false
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun findAvailableSafName(treeUri: Uri, parentDocId: String, desired: String): String {
+    if (!childExistsInTree(treeUri, parentDocId, desired)) return desired
+    val dot = desired.lastIndexOf('.')
+    val stem = if (dot > 0 && dot < desired.length - 1) desired.substring(0, dot) else desired
+    val ext = if (dot > 0 && dot < desired.length - 1) desired.substring(dot) else ""
+    for (i in 1 until 10000) {
+      val candidate = "$stem ($i)$ext"
+      if (!childExistsInTree(treeUri, parentDocId, candidate)) return candidate
+    }
+    throw IllegalStateException("Too many filename collisions in destination folder")
+  }
+
+  private fun isDirDocEmpty(treeUri: Uri, dirDocId: String): Boolean {
+    val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+    val proj = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+    return try {
+      contentResolver.query(childrenUri, proj, null, null, null)?.use { c -> !c.moveToFirst() } ?: false
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun runSafCleanupBg(
+    idsJson: String,
+    actionKind: String,
+    destTreeUriStr: String,
+    pruneEmpty: Boolean
+  ) {
+    Thread {
+      try {
+        cancelFlag.set(false)
+        val idsArr = JSONArray(idsJson)
+        val selected = HashSet<Int>()
+        for (i in 0 until idsArr.length()) selected.add(idsArr.getInt(i))
+
+        val destTreeUri = if (actionKind == "folder") Uri.parse(destTreeUriStr) else null
+        val destDocId = if (destTreeUri != null) {
+          if (sessionRootTreeUris.contains(destTreeUriStr)) {
+            throw IllegalStateException("Choose a folder separate from all scan folders")
+          }
+          DocumentsContract.getTreeDocumentId(destTreeUri)
+        } else null
+
+        val plan = ArrayList<Pair<SafEntry, SafEntry>>()
+        for (group in sessionGroups) {
+          val victims = group.filter { selected.contains(it.id) }
+          if (victims.isEmpty()) continue
+          if (victims.any { it.isProtected }) {
+            throw IllegalStateException("Protected reference files cannot be removed")
+          }
+          val keeper = group.firstOrNull { it.isProtected }
+            ?: group.firstOrNull { !selected.contains(it.id) }
+            ?: throw IllegalStateException("Keep at least one copy in every group")
+          for (v in victims) plan.add(Pair(v, keeper))
+        }
+
+        setProgress("Removing duplicates", 0, plan.size)
+        val errors = JSONArray()
+        var count = 0
+
+        for ((idx, pair) in plan.withIndex()) {
+          if (cancelFlag.get()) {
+            errors.put("Stopped by user")
+            break
+          }
+          val (victim, keeper) = pair
+          try {
+            val kMeta = queryDocMeta(keeper.docUri) ?: throw IllegalStateException("Keep copy missing")
+            val vMeta = queryDocMeta(victim.docUri) ?: throw IllegalStateException("File missing")
+            if (kMeta.first != keeper.size || vMeta.first != victim.size) {
+              throw IllegalStateException("File changed since scan")
+            }
+            val (kHash, _) = streamSha256(keeper.docUri)
+            val (vHash, _) = streamSha256(victim.docUri)
+            if (kHash != keeper.sha256 || vHash != victim.sha256 || kHash != vHash) {
+              throw IllegalStateException("File content changed since scan")
+            }
+
+            if (actionKind == "folder" && destTreeUri != null && destDocId != null) {
+              val parentUri = DocumentsContract.buildDocumentUriUsingTree(destTreeUri, destDocId)
+              val ext = fileExtension(victim.name)
+              val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                ?: "application/octet-stream"
+              val targetName = findAvailableSafName(destTreeUri, destDocId, victim.name)
+              val createdUri = DocumentsContract.createDocument(
+                contentResolver,
+                parentUri,
+                mime,
+                targetName
+              ) ?: throw IllegalStateException("Could not create destination file")
+              try {
+                val input = contentResolver.openInputStream(victim.docUri)
+                  ?: throw IllegalStateException("Cannot read source file")
+                val output = contentResolver.openOutputStream(createdUri)
+                  ?: throw IllegalStateException("Cannot write destination file")
+                var copied = 0L
+                val buf = ByteArray(64 * 1024)
+                input.use { src ->
+                  output.use { dst ->
+                    while (true) {
+                      val n = src.read(buf)
+                      if (n <= 0) break
+                      dst.write(buf, 0, n)
+                      copied += n
+                    }
+                    dst.flush()
+                  }
+                }
+                if (copied != victim.size) {
+                  throw IllegalStateException("Incomplete copy to destination")
+                }
+                val (dstHash, dstLen) = streamSha256(createdUri)
+                if (dstLen != victim.size || dstHash != victim.sha256) {
+                  throw IllegalStateException("Copied file verification failed")
+                }
+              } catch (e: Exception) {
+                try { DocumentsContract.deleteDocument(contentResolver, createdUri) } catch (_: Exception) {}
+                throw e
+              }
+              if (!DocumentsContract.deleteDocument(contentResolver, victim.docUri)) {
+                throw IllegalStateException("Copied, but could not remove original file")
+              }
+            } else {
+              if (!DocumentsContract.deleteDocument(contentResolver, victim.docUri)) {
+                throw IllegalStateException("Could not delete file")
+              }
+            }
+
+            if (pruneEmpty) {
+              for (parentDocId in victim.parentDocIds.asReversed()) {
+                if (!isDirDocEmpty(victim.treeUri, parentDocId)) break
+                val dirUri = DocumentsContract.buildDocumentUriUsingTree(victim.treeUri, parentDocId)
+                if (!DocumentsContract.deleteDocument(contentResolver, dirUri)) break
+              }
+            }
+            count++
+          } catch (e: Exception) {
+            errors.put("\${victim.displayPath} — \${e.message ?: "Operation failed"}")
+          }
+          progDone.set(idx + 1)
+        }
+
+        sessionEntries.clear()
+        sessionGroups = emptyList()
+        val report = JSONObject()
+          .put("count", count)
+          .put("errors", errors)
+          .put("groups", JSONArray())
+        dispatchCustomEvent(
+          "android-saf-cleanup-done",
+          JSONObject().put("ok", true).put("report", report).toString()
+        )
+      } catch (e: Exception) {
+        dispatchCustomEvent(
+          "android-saf-cleanup-done",
+          JSONObject().put("ok", false).put("error", e.message ?: "Cleanup failed").toString()
+        )
+      }
+    }.start()
+  }
+
+  private fun copyTextToClipboard(text: String): Boolean {
+    return try {
+      val manager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+      manager.setPrimaryClip(ClipData.newPlainText("${appName}", text))
+      true
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun openExternalUrl(url: String): Boolean {
+    if (!url.startsWith("https://github.com/${repoSlug}")) return false
+    return try {
+      val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      startActivity(intent)
+      true
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun canInstallUpdates(): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      packageManager.canRequestPackageInstalls()
+    } else true
+  }
+
+  private fun openInstallPermissionSettings() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      try {
+        val intent = Intent(
+          Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+          Uri.parse("package:$packageName")
+        ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+        startActivity(intent)
+      } catch (_: Exception) {
+      }
+    }
+  }
+
+  private fun deleteUpdateFile(filePath: String) {
+    try {
+      val updatesDir = File(cacheDir, "updates").canonicalFile
+      val target = File(filePath).canonicalFile
+      if (target.path.startsWith(updatesDir.path) && target.isFile) {
+        target.delete()
+      }
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun emitUpdateProgress(phase: String, done: Long, total: Long) {
+    val payload = JSONObject()
+      .put("phase", phase)
+      .put("done", done)
+      .put("total", total)
+      .toString()
+    dispatchCustomEvent("android-update-progress", payload)
+  }
+
+  private fun emitUpdateDownloaded(ok: Boolean, filePath: String, sumsText: String, sigB64: String, error: String) {
+    val payload = JSONObject()
+      .put("ok", ok)
+      .put("filePath", filePath)
+      .put("sumsText", sumsText)
+      .put("sigB64", sigB64)
+      .put("error", error)
+      .toString()
+    dispatchCustomEvent("android-update-downloaded", payload)
+  }
+
+  private fun openHttpConnection(urlStr: String): HttpURLConnection {
+    var currentUrl = urlStr
+    for (i in 0 until 6) {
+      val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+        instanceFollowRedirects = true
+        connectTimeout = 15000
+        readTimeout = 60000
+        setRequestProperty("User-Agent", "${slug}-updater")
+      }
+      val code = conn.responseCode
+      if (code in listOf(301, 302, 303, 307, 308)) {
+        val loc = conn.getHeaderField("Location")
+        conn.disconnect()
+        if (loc.isNullOrBlank()) throw IllegalStateException("Redirect missing Location header")
+        currentUrl = loc
+        continue
+      }
+      return conn
+    }
+    throw IllegalStateException("Too many redirects while downloading update")
+  }
+
+  private fun fetchText(urlStr: String): String {
+    val conn = openHttpConnection(urlStr)
+    try {
+      if (conn.responseCode !in 200..299) {
+        throw IllegalStateException("HTTP \${conn.responseCode} fetching update metadata")
+      }
+      return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+    } finally {
+      conn.disconnect()
+    }
+  }
+
+  private fun startAndroidUpdateDownload(tag: String, assetName: String) {
+    Thread {
+      try {
+        val validTag = Regex("^v[0-9]+\\\\.[0-9]+\\\\.[0-9]+([.-][0-9A-Za-z.]+)?$").matches(tag)
+        val validAsset = Regex("^${escapedSlug}-v[0-9A-Za-z.-]+-android-(arm64|x64)\\\\.apk$").matches(assetName)
+        if (!validTag || !validAsset) {
+          emitUpdateDownloaded(false, "", "", "", "Invalid update target")
+          return@Thread
+        }
+        emitUpdateProgress("Preparing update", 0L, 0L)
+        val base = "https://github.com/${repoSlug}/releases/download/$tag"
+        val sumsText = fetchText("$base/SHA256SUMS.txt")
+        val sigB64 = fetchText("$base/SHA256SUMS.txt.sig").trim()
+
+        val updatesDir = File(cacheDir, "updates")
+        if (!updatesDir.exists()) updatesDir.mkdirs()
+        updatesDir.listFiles()?.forEach { f ->
+          if (f.isFile && f.name.endsWith(".apk")) f.delete()
+        }
+        val outFile = File(updatesDir, assetName)
+        val conn = openHttpConnection("$base/$assetName")
+        try {
+          if (conn.responseCode !in 200..299) {
+            emitUpdateDownloaded(false, "", "", "", "HTTP \${conn.responseCode} downloading APK")
+            return@Thread
+          }
+          val total = conn.contentLengthLong.coerceAtLeast(0L)
+          var done = 0L
+          var lastEmit = 0L
+          emitUpdateProgress("Downloading update", 0L, total)
+          val buffer = ByteArray(64 * 1024)
+          conn.inputStream.use { input ->
+            FileOutputStream(outFile).use { output ->
+              while (true) {
+                val n = input.read(buffer)
+                if (n <= 0) break
+                output.write(buffer, 0, n)
+                done += n
+                val now = System.currentTimeMillis()
+                if (now - lastEmit >= 120L || (total > 0L && done >= total)) {
+                  lastEmit = now
+                  emitUpdateProgress("Downloading update", done, total)
+                }
+              }
+              output.flush()
+            }
+          }
+        } finally {
+          conn.disconnect()
+        }
+        emitUpdateDownloaded(true, outFile.absolutePath, sumsText, sigB64, "")
+      } catch (e: Exception) {
+        emitUpdateDownloaded(false, "", "", "", e.message ?: "Download failed")
+      }
+    }.start()
+  }
+
+  private fun installAndroidApk(filePath: String): String {
+    if (!canInstallUpdates()) return "needs_permission"
+    return try {
+      val updatesDir = File(cacheDir, "updates").canonicalFile
+      val target = File(filePath).canonicalFile
+      if (!target.path.startsWith(updatesDir.path) || !target.isFile) {
+        return "error:Update file unavailable"
+      }
+      val authority = ${fileProviderAuthorityExpr}
+      val apkUri = FileProvider.getUriForFile(this, authority, target)
+      val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(apkUri, "application/vnd.android.package-archive")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      startActivity(intent)
+      "started"
+    } catch (e: Exception) {
+      "error:\${e.message ?: "Could not launch APK installer"}"
+    }
+  }
+
+  private fun applySystemBarStyle(surfaceHex: String, isDark: Boolean) {
+    try {
+      val color = Color.parseColor(surfaceHex)
+      window.decorView.setBackgroundColor(color)
+      findViewById<View>(android.R.id.content)?.setBackgroundColor(color)
+    } catch (_: IllegalArgumentException) {
+    }
+    val controller = WindowCompat.getInsetsController(window, window.decorView)
+    controller.isAppearanceLightStatusBars = !isDark
+    controller.isAppearanceLightNavigationBars = !isDark
+  }
+
+  inner class SystemBarsBridge {
+    @JavascriptInterface
+    fun setTheme(surfaceHex: String, isDark: Boolean) {
+      runOnUiThread { applySystemBarStyle(surfaceHex, isDark) }
+    }
+
+    @JavascriptInterface
+    fun apiLevel(): Int = Build.VERSION.SDK_INT
+
+    @JavascriptInterface
+    fun supportsTrash(): Boolean = false
+
+    @JavascriptInterface
+    fun copyText(text: String): Boolean = copyTextToClipboard(text)
+
+    @JavascriptInterface
+    fun openUrl(url: String): Boolean = openExternalUrl(url)
+
+    @JavascriptInterface
+    fun pickSafFolder() {
+      runOnUiThread { launchSafFolderPicker() }
+    }
+
+    @JavascriptInterface
+    fun startSafScan(rootsJson: String, optionsJson: String) {
+      runSafScan(rootsJson, optionsJson)
+    }
+
+    @JavascriptInterface
+    fun getSafProgress(): String {
+      return JSONObject()
+        .put("phase", progPhase.get())
+        .put("done", progDone.get())
+        .put("total", progTotal.get())
+        .toString()
+    }
+
+    @JavascriptInterface
+    fun cancelSafOperation() {
+      cancelFlag.set(true)
+    }
+
+    @JavascriptInterface
+    fun clearSafSession() {
+      sessionEntries.clear()
+      sessionGroups = emptyList()
+    }
+
+    @JavascriptInterface
+    fun runSafCleanup(idsJson: String, actionKind: String, destTreeUri: String, pruneEmpty: Boolean) {
+      runSafCleanupBg(idsJson, actionKind, destTreeUri, pruneEmpty)
+    }
+
+    @JavascriptInterface
+    fun canInstallUpdates(): Boolean = this@MainActivity.canInstallUpdates()
+
+    @JavascriptInterface
+    fun openInstallPermissionSettings() {
+      runOnUiThread { this@MainActivity.openInstallPermissionSettings() }
+    }
+
+    @JavascriptInterface
+    fun downloadUpdate(tag: String, assetName: String) {
+      startAndroidUpdateDownload(tag, assetName)
+    }
+
+    @JavascriptInterface
+    fun installUpdateApk(filePath: String): String = installAndroidApk(filePath)
+
+    @JavascriptInterface
+    fun deleteUpdateFile(filePath: String) {
+      this@MainActivity.deleteUpdateFile(filePath)
+    }
+  }
+}
+`;
+
+  fs.writeFileSync(mainActivityPath, mainActivityKt, "utf8");
+  console.log(`Updated ${mainActivityPath} with SAF-only scanner, cleaner, and updater bridge.`);
+
+  copyAdaptiveIcons(resRoot, iconSrcRoot);
+}
