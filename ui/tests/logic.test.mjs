@@ -124,3 +124,13 @@ test("the copy with the most complete information is kept, ties fall through", a
   assert.deepEqual(criteria({ ...config, detailsLabel: "Tags" }), ["info_most", "name_asc"]);
   assert.deepEqual(criteria(config), ["name_asc"]);
 });
+
+test("release notes are shown as plain text", async () => {
+  const { plainReleaseNotes } = await import("../src/updates.ts");
+  const link = "**Full Changelog**: https://github.com/o/r/compare/v1.0.2...v1.1.0";
+  assert.equal(plainReleaseNotes(link), "");
+  assert.equal(
+    plainReleaseNotes(`## What's new\r\n* Adds **dark** mode by [Ann](https://x.y)\r\n- Fixes \`scan\`\r\n\r\n\r\n${link}`),
+    "What's new\n• Adds dark mode by Ann\n• Fixes scan"
+  );
+});

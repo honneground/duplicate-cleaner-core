@@ -1655,7 +1655,9 @@ body.is-reordering * {
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
-  font: 12.5px/1.5 ui-monospace, Consolas, monospace;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -2082,10 +2084,20 @@ body.is-reordering * {
 
 .dialog-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   margin-top: 4px;
+}
+
+/* Three or more buttons do not fit side by side on a phone: stack them, main action on top. */
+@media (max-width: 520px) {
+  .dialog-actions:has(> :nth-child(3)) {
+    flex-direction: column-reverse;
+    flex-wrap: nowrap;
+    align-items: stretch;
+  }
 }
 
 @media (max-width: 1020px) {
@@ -2703,6 +2715,10 @@ body.is-reordering * {
   max-width: 260px;
 }
 
+.setting-row > .keep-rule-trigger {
+  max-width: 320px;
+}
+
 .keep-rule-trigger .m3-select-label {
   flex: 1;
   text-align: left;
@@ -3006,6 +3022,15 @@ body.is-reordering * {
 
   .keep-rule-trigger {
     max-width: none;
+  }
+
+  /* A long rule moves below its label instead of leaving the screen. */
+  .setting-row.is-keep-rule {
+    flex-wrap: wrap;
+  }
+
+  .setting-row.is-keep-rule > .keep-rule-trigger {
+    max-width: 100%;
   }
 }
 

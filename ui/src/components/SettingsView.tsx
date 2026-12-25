@@ -472,7 +472,7 @@ export function SettingsView({
         <section className="settings-group">
           <h2 className="settings-heading">Cleanup</h2>
 
-          <div className="setting-row is-inline-action">
+          <div className="setting-row is-inline-action is-keep-rule">
             <span className="setting-title">Default keep rule</span>
             <button
               type="button"

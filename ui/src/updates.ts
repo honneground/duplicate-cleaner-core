@@ -76,6 +76,25 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+/** Release notes as plain text. The changelog link is left out: the dialog links to the release. */
+export function plainReleaseNotes(markdown: string): string {
+  return markdown
+    .replace(/\r\n?/g, "\n")
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .split("\n")
+    .filter((line) => !/^\W*Full Changelog\b/i.test(line))
+    .map((line) =>
+      line
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/^(\s*)[*-]\s+/, "$1• ")
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/\*\*|`/g, "")
+    )
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 type GitHubReleasePayload = {
   tag_name?: string;
   html_url?: string;
@@ -143,7 +162,7 @@ export async function checkForUpdates(
         latestVersion,
         tag: rawTag,
         url: safeUrl,
-        notes: typeof data.body === "string" ? data.body.trim() : "",
+        notes: typeof data.body === "string" ? plainReleaseNotes(data.body) : "",
         publishedAt: typeof data.published_at === "string" ? data.published_at : null,
       };
     }
