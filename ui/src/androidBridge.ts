@@ -22,10 +22,22 @@ export type AndroidUpdateProgress = {
 
 export type AndroidUpdateDownloadResult = {
   ok: boolean;
+  slug?: string;
+  tag?: string;
+  assetName?: string;
   filePath: string;
   sumsText: string;
   sigB64: string;
   error: string;
+};
+
+export type PendingAndroidApk = {
+  slug: string;
+  tag: string;
+  assetName: string;
+  filePath: string;
+  sumsText: string;
+  sigB64: string;
 };
 
 declare global {
@@ -55,7 +67,11 @@ declare global {
       ) => void;
       canInstallUpdates?: () => boolean;
       openInstallPermissionSettings?: () => void;
+      isAppInstalled?: (packageName: string) => boolean;
+      launchApp?: (packageName: string) => boolean;
       downloadUpdate?: (tag: string, assetName: string) => void;
+      downloadReleaseApk?: (slug: string, tag: string, assetName: string) => void;
+      getPendingUpdateApks?: () => string;
       installUpdateApk?: (filePath: string) => string;
       deleteUpdateFile?: (filePath: string) => void;
     };
@@ -437,6 +453,116 @@ export function openAndroidInstallSettings(): void {
   } catch {
     // Ignore when bridge is unavailable.
   }
+}
+
+export function isAndroidAppInstalled(packageName: string): boolean {
+  try {
+    const bridge = window.AndroidSystemBars;
+    if (!bridge || typeof bridge.isAppInstalled !== "function") return false;
+    return Boolean(bridge.isAppInstalled(packageName));
+  } catch {
+    return false;
+  }
+}
+
+export function launchAndroidApp(packageName: string): boolean {
+  try {
+    const bridge = window.AndroidSystemBars;
+    if (!bridge || typeof bridge.launchApp !== "function") return false;
+    return Boolean(bridge.launchApp(packageName));
+  } catch {
+    return false;
+  }
+}
+
+export function getPendingAndroidApks(): PendingAndroidApk[] {
+  try {
+    const raw = window.AndroidSystemBars?.getPendingUpdateApks?.();
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PendingAndroidApk =>
+        Boolean(item) &&
+        typeof item.slug === "string" &&
+        typeof item.tag === "string" &&
+        typeof item.assetName === "string" &&
+        typeof item.filePath === "string" &&
+        typeof item.sumsText === "string" &&
+        typeof item.sigB64 === "string"
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function downloadAndroidReleaseApk(
+  slug: string,
+  tag: string,
+  assetName: string,
+  onProgress: (p: AndroidUpdateProgress) => void
+): Promise<AndroidUpdateDownloadResult> {
+  return new Promise((resolve) => {
+    const bridge = window.AndroidSystemBars;
+    const hasGeneralized = typeof bridge?.downloadReleaseApk === "function";
+    const hasLegacy = typeof bridge?.downloadUpdate === "function";
+    if (!bridge || (!hasGeneralized && !hasLegacy)) {
+      resolve({
+        ok: false,
+        filePath: "",
+        sumsText: "",
+        sigB64: "",
+        error: "Android in-app downloader is unavailable",
+      });
+      return;
+    }
+
+    const onProgEvent = (event: Event) => {
+      const detail = (event as CustomEvent<Partial<AndroidUpdateProgress>>).detail;
+      onProgress({
+        phase: typeof detail?.phase === "string" ? detail.phase : "Downloading APK",
+        done: typeof detail?.done === "number" ? detail.done : 0,
+        total: typeof detail?.total === "number" ? detail.total : 0,
+      });
+    };
+
+    const onDone = (event: Event) => {
+      const detail = (event as CustomEvent<Partial<AndroidUpdateDownloadResult>>).detail;
+      if (detail?.slug && detail.slug !== slug) return;
+      window.removeEventListener("android-update-progress", onProgEvent);
+      window.removeEventListener("android-update-downloaded", onDone);
+      resolve({
+        ok: Boolean(detail?.ok),
+        slug: typeof detail?.slug === "string" ? detail.slug : slug,
+        tag: typeof detail?.tag === "string" ? detail.tag : tag,
+        assetName: typeof detail?.assetName === "string" ? detail.assetName : assetName,
+        filePath: typeof detail?.filePath === "string" ? detail.filePath : "",
+        sumsText: typeof detail?.sumsText === "string" ? detail.sumsText : "",
+        sigB64: typeof detail?.sigB64 === "string" ? detail.sigB64 : "",
+        error: typeof detail?.error === "string" ? detail.error : "",
+      });
+    };
+
+    window.addEventListener("android-update-progress", onProgEvent);
+    window.addEventListener("android-update-downloaded", onDone);
+    try {
+      if (hasGeneralized) {
+        bridge.downloadReleaseApk!(slug, tag, assetName);
+      } else {
+        bridge.downloadUpdate!(tag, assetName);
+      }
+    } catch (err) {
+      window.removeEventListener("android-update-progress", onProgEvent);
+      window.removeEventListener("android-update-downloaded", onDone);
+      resolve({
+        ok: false,
+        filePath: "",
+        sumsText: "",
+        sigB64: "",
+        error: String(err),
+      });
+    }
+  });
 }
 
 export function downloadAndroidUpdate(

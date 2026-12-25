@@ -134,3 +134,42 @@ test("release notes are shown as plain text", async () => {
     "What's new\n• Adds dark mode by Ann\n• Fixes scan"
   );
 });
+
+test("sisterAppsFor excludes current app and isPendingApkNewer compares versions", async () => {
+  const { FAMILY_APPS, sisterAppsFor, isPendingApkNewer } = await import(
+    "../src/familyCatalog.ts"
+  );
+  assert.equal(FAMILY_APPS.length, 4);
+  const sisters = sisterAppsFor("duplicate-image-cleaner");
+  assert.equal(sisters.length, 3);
+  assert.equal(sisters.some((a) => a.slug === "duplicate-image-cleaner"), false);
+  assert.equal(isPendingApkNewer("v1.2.0", "1.1.1"), true);
+  assert.equal(isPendingApkNewer("v1.1.1", "1.1.1"), false);
+  assert.equal(isPendingApkNewer("v1.1.0", "1.1.1"), false);
+});
+
+test("fetchLatestRelease sanitizes untrusted URLs and handles errors", async () => {
+  const { fetchLatestRelease } = await import("../src/updates.ts");
+  const ok = await fetchLatestRelease("honneground/duplicate-file-cleaner", async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      tag_name: "v1.2.0",
+      html_url: "https://evil.example/payload",
+      body: "## Notes\n- Added sister apps",
+      published_at: "2026-12-25T10:00:00Z",
+    }),
+  }));
+  assert.equal(ok.status, "ok");
+  assert.equal(ok.tag, "v1.2.0");
+  assert.equal(ok.latestVersion, "1.2.0");
+  assert.equal(ok.url, "https://github.com/honneground/duplicate-file-cleaner/releases");
+  assert.equal(ok.notes, "Notes\n• Added sister apps");
+
+  const limited = await fetchLatestRelease("honneground/duplicate-file-cleaner", async () => ({
+    ok: false,
+    status: 403,
+    json: async () => ({}),
+  }));
+  assert.equal(limited.status, "error");
+});

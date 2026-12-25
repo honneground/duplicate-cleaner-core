@@ -2,6 +2,7 @@ pub mod analyzer;
 pub mod cache;
 pub mod cleaner;
 pub mod config;
+pub mod family;
 pub mod installer;
 pub mod runtime;
 pub mod scanner;

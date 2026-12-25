@@ -1637,6 +1637,43 @@ body.is-reordering * {
   flex-shrink: 0;
 }
 
+.pending-apk-row {
+  gap: 10px 12px;
+}
+
+.pending-apk-row .setting-copy {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.pending-apk-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sister-modal-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.sister-modal-header .setting-copy {
+  min-width: 0;
+  gap: 2px;
+}
+
+.sister-modal-header .dialog-title {
+  margin: 0;
+}
+
+.sister-modal-header .dialog-sub {
+  margin: 0;
+}
+
 .update-error-row {
   gap: 12px;
 }

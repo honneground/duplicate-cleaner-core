@@ -102,11 +102,25 @@ type GitHubReleasePayload = {
   published_at?: string | null;
 };
 
-export async function checkForUpdates(
-  currentVersion: string,
+export type LatestReleaseResult =
+  | {
+      status: "ok";
+      latestVersion: string;
+      tag: string;
+      url: string;
+      notes: string;
+      publishedAt: string | null;
+    }
+  | {
+      status: "error";
+      message: string;
+      releasesUrl: string;
+    };
+
+export async function fetchLatestRelease(
   repoSlug: string,
   fetchImpl: typeof fetch = fetch
-): Promise<UpdateCheckResult> {
+): Promise<LatestReleaseResult> {
   const repoUrl = repoUrlFor(repoSlug);
   const releasesUrl = releasesUrlFor(repoSlug);
   const apiUrl = latestReleaseApiFor(repoSlug);
@@ -149,29 +163,18 @@ export async function checkForUpdates(
     }
 
     const latestVersion = rawTag.replace(/^v/i, "");
-    const normalizedCurrent = currentVersion.trim().replace(/^v/i, "");
     const safeUrl =
       typeof data.html_url === "string" && data.html_url.startsWith(repoUrl)
         ? data.html_url
         : releasesUrl;
 
-    if (compareVersions(latestVersion, normalizedCurrent) > 0) {
-      return {
-        status: "available",
-        currentVersion: normalizedCurrent,
-        latestVersion,
-        tag: rawTag,
-        url: safeUrl,
-        notes: typeof data.body === "string" ? plainReleaseNotes(data.body) : "",
-        publishedAt: typeof data.published_at === "string" ? data.published_at : null,
-      };
-    }
-
     return {
-      status: "up_to_date",
-      currentVersion: normalizedCurrent,
+      status: "ok",
       latestVersion,
+      tag: rawTag,
       url: safeUrl,
+      notes: typeof data.body === "string" ? plainReleaseNotes(data.body) : "",
+      publishedAt: typeof data.published_at === "string" ? data.published_at : null,
     };
   } catch (err) {
     const isAbort =
@@ -187,6 +190,35 @@ export async function checkForUpdates(
   } finally {
     globalThis.clearTimeout(timer);
   }
+}
+
+export async function checkForUpdates(
+  currentVersion: string,
+  repoSlug: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<UpdateCheckResult> {
+  const latest = await fetchLatestRelease(repoSlug, fetchImpl);
+  if (latest.status === "error") {
+    return latest;
+  }
+  const normalizedCurrent = currentVersion.trim().replace(/^v/i, "");
+  if (compareVersions(latest.latestVersion, normalizedCurrent) > 0) {
+    return {
+      status: "available",
+      currentVersion: normalizedCurrent,
+      latestVersion: latest.latestVersion,
+      tag: latest.tag,
+      url: latest.url,
+      notes: latest.notes,
+      publishedAt: latest.publishedAt,
+    };
+  }
+  return {
+    status: "up_to_date",
+    currentVersion: normalizedCurrent,
+    latestVersion: latest.latestVersion,
+    url: latest.url,
+  };
 }
 
 export function expectedAndroidAssetName(tag: string, arch?: string, slug = "duplicate-image-cleaner"): string | null {

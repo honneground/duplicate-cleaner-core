@@ -86,6 +86,16 @@ if (!xml.includes("android:requestLegacyExternalStorage")) {
   );
 }
 
+if (!xml.includes("<queries>")) {
+  const queriesBlock = `    <queries>
+        <package android:name="local.duplicate_image_cleaner.desktop" />
+        <package android:name="local.duplicate_file_cleaner.desktop" />
+        <package android:name="com.honneground.duplicatedocumentcleaner" />
+        <package android:name="com.honneground.duplicatemusiccleaner" />
+    </queries>\n\n`;
+  xml = xml.replace("<application", `${queriesBlock}<application`);
+}
+
 // Configure FileProvider cache path for verified in-app APK updates without duplicating an existing provider.
 let fileProviderAuthorityExpr = '"$packageName.fileprovider"';
 const fpRegex = /<provider\b[\s\S]*?android:name="androidx\.core\.content\.FileProvider"[\s\S]*?<\/provider>/;
@@ -236,6 +246,18 @@ class MainActivity : TauriActivity() {
   private val prefsName = "dic_permissions"
   private val prefRequestedPhotos = "requested_photos"
   private val reqPhotosCode = 1001
+  private val familyPackages = setOf(
+    "local.duplicate_image_cleaner.desktop",
+    "local.duplicate_file_cleaner.desktop",
+    "com.honneground.duplicatedocumentcleaner",
+    "com.honneground.duplicatemusiccleaner"
+  )
+  private val familyRepos = mapOf(
+    "duplicate-image-cleaner" to "honneground/duplicate-image-cleaner",
+    "duplicate-file-cleaner" to "honneground/duplicate-file-cleaner",
+    "duplicate-document-cleaner" to "honneground/duplicate-document-cleaner",
+    "duplicate-music-cleaner" to "honneground/duplicate-music-cleaner"
+  )
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -395,6 +417,7 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     notifyPhotoPermission()
+    notifyInstallPermissionState()
   }
 
   @Suppress("DEPRECATION")
@@ -1074,6 +1097,37 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  private fun isFamilyAppInstalled(pkg: String): Boolean {
+    if (pkg !in familyPackages) return false
+    return try {
+      packageManager.getLaunchIntentForPackage(pkg) != null
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun launchFamilyApp(pkg: String): Boolean {
+    if (pkg !in familyPackages) return false
+    return try {
+      val intent = packageManager.getLaunchIntentForPackage(pkg) ?: return false
+      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      startActivity(intent)
+      true
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  private fun notifyInstallPermissionState() {
+    val payload = JSONObject().put("allowed", canInstallUpdates()).toString()
+    runOnUiThread {
+      webViewRef?.evaluateJavascript(
+        "window.dispatchEvent(new CustomEvent('android-install-permission-changed',{detail:$payload}));",
+        null
+      )
+    }
+  }
+
   private fun emitUpdateProgress(phase: String, done: Long, total: Long) {
     val payload = JSONObject()
       .put("phase", phase)
@@ -1090,6 +1144,9 @@ class MainActivity : TauriActivity() {
 
   private fun emitUpdateDownloaded(
     ok: Boolean,
+    slug: String,
+    tag: String,
+    assetName: String,
     filePath: String,
     sumsText: String,
     sigB64: String,
@@ -1097,6 +1154,9 @@ class MainActivity : TauriActivity() {
   ) {
     val payload = JSONObject()
       .put("ok", ok)
+      .put("slug", slug)
+      .put("tag", tag)
+      .put("assetName", assetName)
       .put("filePath", filePath)
       .put("sumsText", sumsText)
       .put("sigB64", sigB64)
@@ -1144,40 +1204,58 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private fun startAndroidUpdateDownload(tag: String, assetName: String) {
+  private fun startAndroidReleaseDownload(targetSlug: String, tag: String, assetName: String) {
     Thread {
+      var partFile: File? = null
       try {
-        val validTag = Regex("^v[0-9]+\\\\.[0-9]+\\\\.[0-9]+([.-][0-9A-Za-z.]+)?$").matches(tag)
-        val validAsset = Regex("^${slug}-v[0-9A-Za-z.-]+-android-(arm64|x64)\\\\.apk$").matches(assetName)
-        if (!validTag || !validAsset) {
-          emitUpdateDownloaded(false, "", "", "", "Invalid update target")
+        val targetRepo = familyRepos[targetSlug]
+        if (targetRepo == null) {
+          emitUpdateDownloaded(false, targetSlug, tag, assetName, "", "", "", "Unknown app package")
           return@Thread
         }
-        emitUpdateProgress("Preparing update", 0L, 0L)
-        val base = "https://github.com/${repoSlug}/releases/download/$tag"
-        val sumsText = fetchText("$base/SHA256SUMS.txt")
-        val sigB64 = fetchText("$base/SHA256SUMS.txt.sig").trim()
+        val validTag = Regex("^v[0-9]+\\\\.[0-9]+\\\\.[0-9]+([.-][0-9A-Za-z.]+)?$").matches(tag)
+        val validAsset = Regex("^\${Regex.escape(targetSlug)}-v[0-9A-Za-z.-]+-android-(arm64|x64)\\\\.apk$").matches(assetName)
+        if (!validTag || !validAsset) {
+          emitUpdateDownloaded(false, targetSlug, tag, assetName, "", "", "", "Invalid update target")
+          return@Thread
+        }
+        emitUpdateProgress("Preparing download", 0L, 0L)
+        val base = "https://github.com/\$targetRepo/releases/download/\$tag"
+        val sumsText = fetchText("\$base/SHA256SUMS.txt")
+        val sigB64 = fetchText("\$base/SHA256SUMS.txt.sig").trim()
 
         val updatesDir = File(cacheDir, "updates")
         if (!updatesDir.exists()) updatesDir.mkdirs()
+        val prefix = "\$targetSlug-"
         updatesDir.listFiles()?.forEach { f ->
-          if (f.isFile && f.name.endsWith(".apk")) f.delete()
+          if (
+            f.isFile &&
+            f.name.startsWith(prefix) &&
+            (f.name.endsWith(".apk") ||
+              f.name.endsWith(".apk.part") ||
+              f.name.endsWith(".SHA256SUMS.txt") ||
+              f.name.endsWith(".SHA256SUMS.txt.sig"))
+          ) {
+            f.delete()
+          }
         }
         val outFile = File(updatesDir, assetName)
+        val tempFile = File(updatesDir, "\$assetName.part")
+        partFile = tempFile
 
-        val conn = openHttpConnection("$base/$assetName")
+        val conn = openHttpConnection("\$base/\$assetName")
         try {
           if (conn.responseCode !in 200..299) {
-            emitUpdateDownloaded(false, "", "", "", "HTTP \${conn.responseCode} downloading APK")
+            emitUpdateDownloaded(false, targetSlug, tag, assetName, "", "", "", "HTTP \${conn.responseCode} downloading APK")
             return@Thread
           }
           val total = conn.contentLengthLong.coerceAtLeast(0L)
           var done = 0L
           var lastEmit = 0L
-          emitUpdateProgress("Downloading update", 0L, total)
+          emitUpdateProgress("Downloading APK", 0L, total)
           val buffer = ByteArray(64 * 1024)
           conn.inputStream.use { input ->
-            FileOutputStream(outFile).use { output ->
+            FileOutputStream(tempFile).use { output ->
               while (true) {
                 val n = input.read(buffer)
                 if (n <= 0) break
@@ -1186,7 +1264,7 @@ class MainActivity : TauriActivity() {
                 val now = System.currentTimeMillis()
                 if (now - lastEmit >= 120L || (total > 0L && done >= total)) {
                   lastEmit = now
-                  emitUpdateProgress("Downloading update", done, total)
+                  emitUpdateProgress("Downloading APK", done, total)
                 }
               }
               output.flush()
@@ -1196,20 +1274,68 @@ class MainActivity : TauriActivity() {
           conn.disconnect()
         }
 
+        if (outFile.exists()) outFile.delete()
+        if (!tempFile.renameTo(outFile)) {
+          tempFile.copyTo(outFile, overwrite = true)
+          tempFile.delete()
+        }
+        partFile = null
+
+        File(updatesDir, "\$assetName.SHA256SUMS.txt").writeText(sumsText, Charsets.UTF_8)
+        File(updatesDir, "\$assetName.SHA256SUMS.txt.sig").writeText(sigB64, Charsets.UTF_8)
+
         emitUpdateProgress("Verifying signature", 0L, 0L)
-        emitUpdateDownloaded(true, outFile.absolutePath, sumsText, sigB64, "")
+        emitUpdateDownloaded(true, targetSlug, tag, assetName, outFile.absolutePath, sumsText, sigB64, "")
       } catch (e: Exception) {
-        emitUpdateDownloaded(false, "", "", "", e.message ?: "Update download failed")
+        partFile?.let { if (it.exists()) it.delete() }
+        emitUpdateDownloaded(false, targetSlug, tag, assetName, "", "", "", e.message ?: "Update download failed")
       }
     }.start()
+  }
+
+  private fun getPendingUpdateApksJson(): String {
+    val result = JSONArray()
+    try {
+      val updatesDir = File(cacheDir, "updates")
+      if (!updatesDir.isDirectory) return result.toString()
+      val pattern = Regex("^(duplicate-[a-z]+-cleaner)-(v[0-9A-Za-z.-]+)-android-(arm64|x64)\\\\.apk$")
+      updatesDir.listFiles()?.forEach { apk ->
+        if (!apk.isFile || !apk.name.endsWith(".apk")) return@forEach
+        val match = pattern.matchEntire(apk.name) ?: return@forEach
+        val appSlug = match.groupValues[1]
+        val appTag = match.groupValues[2]
+        if (appSlug !in familyRepos) return@forEach
+        val sumsFile = File(updatesDir, "\${apk.name}.SHA256SUMS.txt")
+        val sigFile = File(updatesDir, "\${apk.name}.SHA256SUMS.txt.sig")
+        if (!sumsFile.isFile || !sigFile.isFile) return@forEach
+        val sumsText = sumsFile.readText(Charsets.UTF_8)
+        val sigB64 = sigFile.readText(Charsets.UTF_8).trim()
+        if (sumsText.isBlank() || sigB64.isBlank()) return@forEach
+        result.put(
+          JSONObject()
+            .put("slug", appSlug)
+            .put("tag", appTag)
+            .put("assetName", apk.name)
+            .put("filePath", apk.absolutePath)
+            .put("sumsText", sumsText)
+            .put("sigB64", sigB64)
+        )
+      }
+    } catch (_: Exception) {
+    }
+    return result.toString()
   }
 
   private fun deleteUpdateFile(filePath: String) {
     try {
       val updatesDir = File(cacheDir, "updates").canonicalFile
       val target = File(filePath).canonicalFile
-      if (target.parentFile == updatesDir && target.isFile) {
-        target.delete()
+      if (target.parentFile == updatesDir) {
+        if (target.isFile) target.delete()
+        val sums = File(updatesDir, "\${target.name}.SHA256SUMS.txt")
+        val sig = File(updatesDir, "\${target.name}.SHA256SUMS.txt.sig")
+        if (sums.isFile) sums.delete()
+        if (sig.isFile) sig.delete()
       }
     } catch (_: Exception) {
     }
@@ -1392,9 +1518,23 @@ class MainActivity : TauriActivity() {
     }
 
     @JavascriptInterface
+    fun isAppInstalled(packageName: String): Boolean = isFamilyAppInstalled(packageName)
+
+    @JavascriptInterface
+    fun launchApp(packageName: String): Boolean = launchFamilyApp(packageName)
+
+    @JavascriptInterface
     fun downloadUpdate(tag: String, assetName: String) {
-      startAndroidUpdateDownload(tag, assetName)
+      startAndroidReleaseDownload("${slug}", tag, assetName)
     }
+
+    @JavascriptInterface
+    fun downloadReleaseApk(targetSlug: String, tag: String, assetName: String) {
+      startAndroidReleaseDownload(targetSlug, tag, assetName)
+    }
+
+    @JavascriptInterface
+    fun getPendingUpdateApks(): String = getPendingUpdateApksJson()
 
     @JavascriptInterface
     fun installUpdateApk(filePath: String): String = installAndroidApk(filePath)

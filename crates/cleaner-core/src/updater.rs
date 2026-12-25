@@ -259,9 +259,9 @@ pub fn verify_downloaded_file(
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn build_http_client(brand: &AppBrandConfig) -> Result<reqwest::blocking::Client, String> {
+fn build_http_client(user_agent_slug: &str) -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
-        .user_agent(format!("{}-updater", brand.slug))
+        .user_agent(format!("{user_agent_slug}-updater"))
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(600))
         .build()
@@ -344,7 +344,7 @@ pub fn download_and_apply_desktop_update(
     let asset_name = expected_asset_name(brand.slug, os, arch, install_kind, &clean_tag)?;
 
     set_update_progress("Preparing update", 0, 0);
-    let client = build_http_client(brand)?;
+    let client = build_http_client(brand.slug)?;
     let base = format!("{}/{clean_tag}", brand.releases_download_base());
     let sums_url = format!("{base}/SHA256SUMS.txt");
     let sig_url = format!("{base}/SHA256SUMS.txt.sig");
@@ -380,6 +380,244 @@ pub fn download_and_apply_desktop_update(
 
     set_update_progress("Installing update", 0, 0);
     apply_verified_desktop_package(brand, app, &clean_tag, install_kind, &download_path)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn download_and_install_sister_app(
+    slug: &str,
+    tag: String,
+) -> Result<UpdateInstallResult, String> {
+    let info = crate::family::find_family_app(slug)
+        .ok_or_else(|| "Unknown sister app".to_string())?;
+    let clean_tag = validate_tag(&tag)?;
+    let os = std::env::consts::OS;
+    let arch = current_arch();
+    let install_kind = detect_install_kind();
+    let asset_name = expected_asset_name(info.slug, os, arch, install_kind, &clean_tag)?;
+
+    set_update_progress("Preparing download", 0, 0);
+    let client = build_http_client(info.slug)?;
+    let base = format!("https://github.com/{}/releases/download/{clean_tag}", info.repo_slug);
+    let sums_url = format!("{base}/SHA256SUMS.txt");
+    let sig_url = format!("{base}/SHA256SUMS.txt.sig");
+    let asset_url = format!("{base}/{asset_name}");
+
+    let sums_bytes = download_bytes(&client, &sums_url)?;
+    let sig_bytes = download_bytes(&client, &sig_url)?;
+    let sig_b64 = std::str::from_utf8(&sig_bytes)
+        .map_err(|_| "Update signature file is not valid UTF-8".to_string())?
+        .trim()
+        .to_string();
+
+    verify_sums_signature(&sums_bytes, &sig_b64, info.update_public_key_b64)?;
+
+    let temp_dir = std::env::temp_dir().join(format!("{}-install", info.slug));
+    fs::create_dir_all(&temp_dir).map_err(|e| format!("Could not create temp directory: {e}"))?;
+    let download_path = temp_dir.join(&asset_name);
+    let _ = fs::remove_file(&download_path);
+
+    if let Err(err) = download_to_file_with_progress(&client, &asset_url, &download_path) {
+        let _ = fs::remove_file(&download_path);
+        return Err(err);
+    }
+
+    set_update_progress("Verifying signature", 0, 0);
+    verify_downloaded_file(
+        info.update_public_key_b64,
+        &download_path,
+        &sums_bytes,
+        &sig_b64,
+        &asset_name,
+    )?;
+
+    set_update_progress("Installing app", 0, 0);
+    install_verified_sister_package(info, &clean_tag, install_kind, &download_path)
+}
+
+#[cfg(target_os = "windows")]
+fn install_verified_sister_package(
+    info: &crate::family::FamilyAppInfo,
+    clean_tag: &str,
+    install_kind: &str,
+    download_path: &Path,
+) -> Result<UpdateInstallResult, String> {
+    use std::process::Command;
+
+    if install_kind == "windows_nsis" {
+        Command::new(download_path)
+            .spawn()
+            .map_err(|e| format!("Could not launch installer: {e}"))?;
+        return Ok(UpdateInstallResult {
+            status: "launched_installer".to_string(),
+            message: format!(
+                "{} installer launched. Follow the prompt to finish installing.",
+                info.app_name
+            ),
+            file_path: Some(download_path.to_string_lossy().into_owned()),
+            command: None,
+        });
+    }
+
+    let install_dir = crate::installer::install_windows_portable_binary(
+        info.app_name,
+        info.slug,
+        clean_tag.trim_start_matches('v'),
+        info.windows_uninstall_key_name,
+        download_path,
+    )?;
+    let _ = fs::remove_file(download_path);
+    Ok(UpdateInstallResult {
+        status: "installed".to_string(),
+        message: format!("{} installed.", info.app_name),
+        file_path: Some(install_dir),
+        command: None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn install_verified_sister_package(
+    info: &crate::family::FamilyAppInfo,
+    _clean_tag: &str,
+    _install_kind: &str,
+    download_path: &Path,
+) -> Result<UpdateInstallResult, String> {
+    use std::process::Command;
+
+    let system_apps = std::path::PathBuf::from("/Applications");
+    let target_dir = if system_apps.is_dir()
+        && fs::metadata(&system_apps)
+            .map(|m| !m.permissions().readonly())
+            .unwrap_or(false)
+    {
+        let probe = system_apps.join(format!(".dc-write-probe-{}", std::process::id()));
+        if fs::write(&probe, b"").is_ok() {
+            let _ = fs::remove_file(&probe);
+            system_apps
+        } else {
+            let home_apps = std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join("Applications"))
+                .ok_or_else(|| "Applications folder is unavailable".to_string())?;
+            fs::create_dir_all(&home_apps)
+                .map_err(|e| format!("Could not create ~/Applications: {e}"))?;
+            home_apps
+        }
+    } else {
+        let home_apps = std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Applications"))
+            .ok_or_else(|| "Applications folder is unavailable".to_string())?;
+        fs::create_dir_all(&home_apps)
+            .map_err(|e| format!("Could not create ~/Applications: {e}"))?;
+        home_apps
+    };
+
+    let dest_app = target_dir.join(format!("{}.app", info.app_name));
+    let staged_app = target_dir.join(format!("{}.app.new", info.app_name));
+    let mount_dir = std::env::temp_dir().join(format!("dc-install-mnt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staged_app);
+    let _ = fs::remove_dir_all(&mount_dir);
+    fs::create_dir_all(&mount_dir).map_err(|e| format!("Could not create mount point: {e}"))?;
+
+    let status = Command::new("hdiutil")
+        .args([
+            "attach",
+            &download_path.to_string_lossy(),
+            "-nobrowse",
+            "-readonly",
+            "-mountpoint",
+            &mount_dir.to_string_lossy(),
+        ])
+        .status()
+        .map_err(|e| format!("Could not mount DMG: {e}"))?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&mount_dir);
+        return Err("Could not mount downloaded DMG".to_string());
+    }
+
+    let mounted_app = mount_dir.join(format!("{}.app", info.app_name));
+    let copy_res = Command::new("ditto")
+        .args([
+            &mounted_app.to_string_lossy().into_owned(),
+            &staged_app.to_string_lossy().into_owned(),
+        ])
+        .status();
+
+    let _ = Command::new("hdiutil")
+        .args(["detach", &mount_dir.to_string_lossy(), "-quiet"])
+        .status();
+    let _ = fs::remove_dir_all(&mount_dir);
+    let _ = fs::remove_file(download_path);
+
+    let copy_status = copy_res.map_err(|e| format!("Could not copy app bundle: {e}"))?;
+    if !copy_status.success() {
+        let _ = fs::remove_dir_all(&staged_app);
+        return Err("Could not copy app into Applications (check permissions)".to_string());
+    }
+    let _ = Command::new("xattr")
+        .args(["-cr", &staged_app.to_string_lossy()])
+        .status();
+    if dest_app.exists() {
+        let _ = fs::remove_dir_all(&dest_app);
+    }
+    fs::rename(&staged_app, &dest_app)
+        .map_err(|e| format!("Could not finalize app installation: {e}"))?;
+
+    Ok(UpdateInstallResult {
+        status: "installed".to_string(),
+        message: format!("{} installed to {}.", info.app_name, dest_app.display()),
+        file_path: Some(dest_app.to_string_lossy().into_owned()),
+        command: None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn install_verified_sister_package(
+    info: &crate::family::FamilyAppInfo,
+    _clean_tag: &str,
+    install_kind: &str,
+    download_path: &Path,
+) -> Result<UpdateInstallResult, String> {
+    if install_kind == "linux_appimage" {
+        let path_str = crate::installer::install_linux_appimage_binary(
+            info.app_name,
+            info.slug,
+            info.desktop_comment,
+            info.desktop_categories,
+            None,
+            download_path,
+        )?;
+        let _ = fs::remove_file(download_path);
+        return Ok(UpdateInstallResult {
+            status: "installed".to_string(),
+            message: format!("{} installed.", info.app_name),
+            file_path: Some(path_str),
+            command: None,
+        });
+    }
+
+    let file_name = download_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let target_dir = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let final_path = target_dir.join(&file_name);
+    if final_path != download_path {
+        if fs::rename(download_path, &final_path).is_err() {
+            fs::copy(download_path, &final_path)
+                .map_err(|e| format!("Could not save verified .deb: {e}"))?;
+            let _ = fs::remove_file(download_path);
+        }
+    }
+    let path_str = final_path.to_string_lossy().into_owned();
+    Ok(UpdateInstallResult {
+        status: "downloaded_manual".to_string(),
+        message: "Verified .deb package downloaded. Install it with apt:".to_string(),
+        file_path: Some(path_str.clone()),
+        command: Some(format!("sudo apt install \"{path_str}\"")),
+    })
 }
 
 /// Waits for the running app to exit, swaps the executable, and starts it again. The registered
@@ -713,6 +951,16 @@ mod tests {
 
         let tampered_sums = format!("{digest_hex}  other-file.bin\n");
         assert!(verify_sums_signature(tampered_sums.as_bytes(), &sig_b64, &pub_b64).is_err());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn sister_install_rejects_unknown_slug_and_invalid_tag() {
+        assert!(download_and_install_sister_app("unknown-app", "v1.0.0".to_string()).is_err());
+        assert!(
+            download_and_install_sister_app("duplicate-image-cleaner", "../bad".to_string())
+                .is_err()
+        );
     }
 
     #[cfg(target_os = "windows")]

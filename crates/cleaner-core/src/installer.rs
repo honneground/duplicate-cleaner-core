@@ -8,13 +8,13 @@ use std::path::PathBuf;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[cfg(target_os = "windows")]
-fn windows_install_dir(brand: &AppBrandConfig) -> Option<PathBuf> {
+fn windows_install_dir_for(app_name: &str) -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(local).join("Programs").join(brand.app_name))
+    Some(PathBuf::from(local).join("Programs").join(app_name))
 }
 
 #[cfg(target_os = "windows")]
-fn windows_start_menu_shortcut(brand: &AppBrandConfig) -> Option<PathBuf> {
+fn windows_start_menu_shortcut_for(app_name: &str) -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
     Some(
         PathBuf::from(appdata)
@@ -22,16 +22,13 @@ fn windows_start_menu_shortcut(brand: &AppBrandConfig) -> Option<PathBuf> {
             .join("Windows")
             .join("Start Menu")
             .join("Programs")
-            .join(format!("{}.lnk", brand.app_name)),
+            .join(format!("{app_name}.lnk")),
     )
 }
 
 #[cfg(target_os = "windows")]
-fn windows_uninstall_key(brand: &AppBrandConfig) -> String {
-    format!(
-        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{}",
-        brand.windows_uninstall_key_name
-    )
+fn windows_uninstall_key_for(uninstall_key_name: &str) -> String {
+    format!(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{uninstall_key_name}")
 }
 
 #[cfg(target_os = "windows")]
@@ -51,7 +48,7 @@ pub fn can_self_install(brand: &AppBrandConfig) -> bool {
         return false;
     };
     let mut installed_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = windows_install_dir(brand) {
+    if let Some(dir) = windows_install_dir_for(brand.app_name) {
         installed_dirs.push(dir);
     }
     for var in ["ProgramFiles", "ProgramFiles(x86)"] {
@@ -65,32 +62,36 @@ pub fn can_self_install(brand: &AppBrandConfig) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-pub fn install_self(brand: &AppBrandConfig) -> Result<String, String> {
+pub fn install_windows_portable_binary(
+    app_name: &str,
+    slug: &str,
+    version: &str,
+    uninstall_key_name: &str,
+    source_exe: &std::path::Path,
+) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
-    let current =
-        std::env::current_exe().map_err(|e| format!("Could not locate executable: {e}"))?;
     let install_dir =
-        windows_install_dir(brand).ok_or_else(|| "LOCALAPPDATA is unavailable".to_string())?;
-    let target_exe = install_dir.join(format!("{}.exe", brand.slug));
+        windows_install_dir_for(app_name).ok_or_else(|| "LOCALAPPDATA is unavailable".to_string())?;
+    let target_exe = install_dir.join(format!("{slug}.exe"));
 
     fs::create_dir_all(&install_dir)
         .map_err(|e| format!("Could not create install folder: {e}"))?;
 
-    if current != target_exe {
-        fs::copy(&current, &target_exe).map_err(|e| {
+    if source_exe != target_exe {
+        fs::copy(source_exe, &target_exe).map_err(|e| {
             if e.raw_os_error() == Some(32)
                 || (e.kind() == std::io::ErrorKind::PermissionDenied && target_exe.exists())
             {
-                format!("Close the running {} window and try again.", brand.app_name)
+                format!("Close the running {app_name} window and try again.")
             } else {
                 format!("Could not install app: {e}")
             }
         })?;
     }
 
-    if let Some(shortcut) = windows_start_menu_shortcut(brand) {
+    if let Some(shortcut) = windows_start_menu_shortcut_for(app_name) {
         if let Some(parent) = shortcut.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -111,13 +112,13 @@ pub fn install_self(brand: &AppBrandConfig) -> Result<String, String> {
         }
     }
 
-    let uninstall_key = windows_uninstall_key(brand);
+    let uninstall_key = windows_uninstall_key_for(uninstall_key_name);
     let uninstall_cmd = format!("\"{}\" --uninstall", target_exe.to_string_lossy());
     let icon_value = format!("{},0", target_exe.to_string_lossy());
     let install_loc = install_dir.to_string_lossy().into_owned();
     let entries = [
-        ("DisplayName", brand.app_name),
-        ("DisplayVersion", brand.app_version),
+        ("DisplayName", app_name),
+        ("DisplayVersion", version),
         ("Publisher", "honneground"),
         ("DisplayIcon", icon_value.as_str()),
         ("InstallLocation", install_loc.as_str()),
@@ -172,6 +173,19 @@ pub fn install_self(brand: &AppBrandConfig) -> Result<String, String> {
 }
 
 #[cfg(target_os = "windows")]
+pub fn install_self(brand: &AppBrandConfig) -> Result<String, String> {
+    let current =
+        std::env::current_exe().map_err(|e| format!("Could not locate executable: {e}"))?;
+    install_windows_portable_binary(
+        brand.app_name,
+        brand.slug,
+        brand.app_version,
+        brand.windows_uninstall_key_name,
+        &current,
+    )
+}
+
+#[cfg(target_os = "windows")]
 pub fn maybe_handle_uninstall_flag(brand: &AppBrandConfig) -> bool {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -180,16 +194,16 @@ pub fn maybe_handle_uninstall_flag(brand: &AppBrandConfig) -> bool {
         return false;
     }
 
-    if let Some(shortcut) = windows_start_menu_shortcut(brand) {
+    if let Some(shortcut) = windows_start_menu_shortcut_for(brand.app_name) {
         let _ = fs::remove_file(shortcut);
     }
-    let uninstall_key = windows_uninstall_key(brand);
+    let uninstall_key = windows_uninstall_key_for(brand.windows_uninstall_key_name);
     let _ = Command::new("reg")
         .args(["delete", &uninstall_key, "/f"])
         .creation_flags(CREATE_NO_WINDOW)
         .status();
 
-    if let (Ok(exe), Some(install_dir)) = (std::env::current_exe(), windows_install_dir(brand)) {
+    if let (Ok(exe), Some(install_dir)) = (std::env::current_exe(), windows_install_dir_for(brand.app_name)) {
         if is_inside_dir_ci(&exe, &install_dir) {
             let exe_s = exe.to_string_lossy();
             let dir_s = install_dir.to_string_lossy();
@@ -230,13 +244,17 @@ pub fn can_self_install(brand: &AppBrandConfig) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub fn install_self(brand: &AppBrandConfig) -> Result<String, String> {
+pub fn install_linux_appimage_binary(
+    app_name: &str,
+    slug: &str,
+    comment: &str,
+    categories: &str,
+    icon_png: Option<&[u8]>,
+    source_appimage: &std::path::Path,
+) -> Result<String, String> {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
-    let appimage = std::env::var_os("APPIMAGE")
-        .map(PathBuf::from)
-        .ok_or_else(|| "Self-installation is only available when running the AppImage".to_string())?;
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| "HOME is unavailable".to_string())?;
@@ -244,33 +262,22 @@ pub fn install_self(brand: &AppBrandConfig) -> Result<String, String> {
     let target_bin = home
         .join(".local")
         .join("bin")
-        .join(format!("{}.AppImage", brand.slug));
-    let icon_path = home
-        .join(".local")
-        .join("share")
-        .join("icons")
-        .join("hicolor")
-        .join("128x128")
-        .join("apps")
-        .join(format!("{}.png", brand.slug));
+        .join(format!("{slug}.AppImage"));
     let desktop_path = home
         .join(".local")
         .join("share")
         .join("applications")
-        .join(format!("{}.desktop", brand.slug));
+        .join(format!("{slug}.desktop"));
 
     if let Some(parent) = target_bin.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Could not create ~/.local/bin: {e}"))?;
-    }
-    if let Some(parent) = icon_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Could not create icon directory: {e}"))?;
     }
     if let Some(parent) = desktop_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create applications directory: {e}"))?;
     }
 
-    fs::copy(&appimage, &target_bin).map_err(|e| format!("Could not copy AppImage: {e}"))?;
+    fs::copy(source_appimage, &target_bin).map_err(|e| format!("Could not copy AppImage: {e}"))?;
     let mut perms = fs::metadata(&target_bin)
         .map_err(|e| format!("Could not read AppImage permissions: {e}"))?
         .permissions();
@@ -278,16 +285,28 @@ pub fn install_self(brand: &AppBrandConfig) -> Result<String, String> {
     fs::set_permissions(&target_bin, perms)
         .map_err(|e| format!("Could not make AppImage executable: {e}"))?;
 
-    fs::write(&icon_path, brand.linux_icon_png)
-        .map_err(|e| format!("Could not install icon: {e}"))?;
+    let icon_line = if let Some(png) = icon_png {
+        let icon_path = home
+            .join(".local")
+            .join("share")
+            .join("icons")
+            .join("hicolor")
+            .join("128x128")
+            .join("apps")
+            .join(format!("{slug}.png"));
+        if let Some(parent) = icon_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create icon directory: {e}"))?;
+        }
+        fs::write(&icon_path, png).map_err(|e| format!("Could not install icon: {e}"))?;
+        format!("Icon={slug}\n")
+    } else {
+        String::new()
+    };
 
     let desktop_content = format!(
-        "[Desktop Entry]\nType=Application\nName={}\nComment={}\nExec=\"{}\"\nIcon={}\nCategories={}\nTerminal=false\n",
-        brand.app_name,
-        brand.desktop_comment,
+        "[Desktop Entry]\nType=Application\nName={app_name}\nComment={comment}\nExec=\"{}\"\n{icon_line}Categories={categories}\nTerminal=false\n",
         target_bin.to_string_lossy(),
-        brand.slug,
-        brand.desktop_categories
     );
     fs::write(&desktop_path, desktop_content)
         .map_err(|e| format!("Could not create desktop entry: {e}"))?;
@@ -297,6 +316,21 @@ pub fn install_self(brand: &AppBrandConfig) -> Result<String, String> {
     }
 
     Ok(target_bin.to_string_lossy().into_owned())
+}
+
+#[cfg(target_os = "linux")]
+pub fn install_self(brand: &AppBrandConfig) -> Result<String, String> {
+    let appimage = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .ok_or_else(|| "Self-installation is only available when running the AppImage".to_string())?;
+    install_linux_appimage_binary(
+        brand.app_name,
+        brand.slug,
+        brand.desktop_comment,
+        brand.desktop_categories,
+        Some(brand.linux_icon_png),
+        &appimage,
+    )
 }
 
 #[cfg(target_os = "linux")]

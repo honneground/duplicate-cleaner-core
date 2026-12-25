@@ -489,14 +489,60 @@ fn verify_downloaded_update(
     sums_text: String,
     sig_b64: String,
     asset_name: String,
+    slug: Option<String>,
 ) -> Result<(), String> {
+    let pubkey_b64 = match slug.as_deref() {
+        None => rt().brand.update_public_key_b64,
+        Some(s) if s == rt().brand.slug => rt().brand.update_public_key_b64,
+        Some(s) => {
+            crate::family::find_family_app(s)
+                .ok_or_else(|| "Unknown app package".to_string())?
+                .update_public_key_b64
+        }
+    };
     updater::verify_downloaded_file(
-        rt().brand.update_public_key_b64,
+        pubkey_b64,
         std::path::Path::new(&file_path),
         sums_text.as_bytes(),
         &sig_b64,
         &asset_name,
     )
+}
+
+#[tauri::command]
+fn get_installed_sister_apps() -> Vec<String> {
+    crate::family::list_installed_family_slugs()
+}
+
+#[tauri::command(async)]
+fn launch_sister_app(#[allow(unused_variables)] slug: String) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        crate::family::launch_installed_family_app(&slug)
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Err("Use the Android app bridge to launch installed apps".to_string())
+    }
+}
+
+#[tauri::command]
+async fn install_sister_app(
+    #[allow(unused_variables)] slug: String,
+    #[allow(unused_variables)] tag: String,
+) -> Result<updater::UpdateInstallResult, String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            updater::download_and_install_sister_app(&slug, tag)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Err("Desktop installer is not available on mobile".to_string())
+    }
 }
 
 #[tauri::command]
@@ -935,6 +981,9 @@ pub fn run_app(
             get_update_progress,
             start_desktop_update,
             verify_downloaded_update,
+            get_installed_sister_apps,
+            launch_sister_app,
+            install_sister_app,
             open_external_url,
             open_containing_folder,
             set_window_theme,

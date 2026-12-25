@@ -1,13 +1,24 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  canAndroidInstallUpdates,
   deleteAndroidUpdateFile,
-  downloadAndroidUpdate,
+  downloadAndroidReleaseApk,
+  getPendingAndroidApks,
   installAndroidApk,
+  isAndroidAppInstalled,
+  launchAndroidApp,
   openAndroidInstallSettings,
   type AndroidUpdateProgress,
+  type PendingAndroidApk,
 } from "../androidBridge.ts";
 import { DEFAULT_MIN_SIZE_OPTIONS, type CleanerAppConfig } from "../appConfig.ts";
+import {
+  isPendingApkNewer,
+  sisterAppsFor,
+  type FamilyAppEntry,
+} from "../familyCatalog.ts";
+import { FamilyAppMark } from "./FamilyAppMark.tsx";
 import {
   CheckIcon,
   CopyIcon,
@@ -34,8 +45,10 @@ import { formatBytes, formatPath } from "../types.ts";
 import {
   checkForUpdates,
   expectedAndroidAssetName,
+  fetchLatestRelease,
   releasesUrlFor,
   repoUrlFor,
+  type LatestReleaseResult,
   type UpdateCheckResult,
 } from "../updates.ts";
 
@@ -109,6 +122,118 @@ export function SettingsView({
   const [installingSelf, setInstallingSelf] = useState(false);
   const [installedPath, setInstalledPath] = useState<string | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
+  const [installPermAllowed, setInstallPermAllowed] = useState(
+    () => os !== "android" || canAndroidInstallUpdates()
+  );
+  const [pendingApks, setPendingApks] = useState<Record<string, PendingAndroidApk>>({});
+  const [installedSisters, setInstalledSisters] = useState<string[]>([]);
+  const [sisterLaunchError, setSisterLaunchError] = useState<Record<string, string>>({});
+  const [sisterModalApp, setSisterModalApp] = useState<FamilyAppEntry | null>(null);
+  const [sisterLoadingRelease, setSisterLoadingRelease] = useState(false);
+  const [sisterRelease, setSisterRelease] = useState<LatestReleaseResult | null>(null);
+  const [sisterInstalling, setSisterInstalling] = useState(false);
+  const [sisterProgress, setSisterProgress] = useState<AndroidUpdateProgress>({
+    phase: "",
+    done: 0,
+    total: 0,
+  });
+  const [sisterError, setSisterError] = useState<string | null>(null);
+  const [sisterInstallResult, setSisterInstallResult] = useState<UpdateInstallResult | null>(null);
+  const [sisterVerifiedApkPath, setSisterVerifiedApkPath] = useState<string | null>(null);
+  const [sisterNeedsInstallPerm, setSisterNeedsInstallPerm] = useState(false);
+  const [sisterCopiedCommand, setSisterCopiedCommand] = useState(false);
+  const awaitingPermForRef = useRef<string | null>(null);
+  const verifiedApkPathRef = useRef<string | null>(null);
+  const sisterVerifiedApkPathRef = useRef<string | null>(null);
+  const verifiedPathsSetRef = useRef<Set<string>>(new Set());
+  const pendingApksRef = useRef<Record<string, PendingAndroidApk>>({});
+
+  verifiedApkPathRef.current = verifiedApkPath;
+  sisterVerifiedApkPathRef.current = sisterVerifiedApkPath;
+  pendingApksRef.current = pendingApks;
+
+  const sisters = useMemo(() => sisterAppsFor(config.slug), [config.slug]);
+  const pendingSelfApk = os === "android" ? pendingApks[config.slug] ?? null : null;
+  const sisterPendingApk =
+    os === "android" && sisterModalApp ? pendingApks[sisterModalApp.slug] ?? null : null;
+
+  function refreshPendingAndInstalled() {
+    if (isWeb) return { allowed: true };
+    if (os === "android") {
+      const installed = sisters
+        .filter((app) => isAndroidAppInstalled(app.androidPackage))
+        .map((app) => app.slug);
+      setInstalledSisters(installed);
+      const allowed = canAndroidInstallUpdates();
+      setInstallPermAllowed(allowed);
+      const nextPending: Record<string, PendingAndroidApk> = {};
+      for (const apk of getPendingAndroidApks()) {
+        if (apk.slug === config.slug && !isPendingApkNewer(apk.tag, appVersion)) {
+          deleteAndroidUpdateFile(apk.filePath);
+          continue;
+        }
+        if (installed.includes(apk.slug)) {
+          deleteAndroidUpdateFile(apk.filePath);
+          continue;
+        }
+        nextPending[apk.slug] = apk;
+      }
+      setPendingApks(nextPending);
+      return { allowed };
+    }
+    invoke<string[]>("get_installed_sister_apps")
+      .then((slugs) => setInstalledSisters(Array.isArray(slugs) ? slugs : []))
+      .catch(() => {});
+    return { allowed: true };
+  }
+
+  useEffect(() => {
+    refreshPendingAndInstalled();
+    if (isWeb) return;
+
+    const handlePermReturn = (allowedOverride?: boolean) => {
+      const state = refreshPendingAndInstalled();
+      const allowed = typeof allowedOverride === "boolean" ? allowedOverride : state.allowed;
+      if (os !== "android" || !allowed || !awaitingPermForRef.current) return;
+      const target = awaitingPermForRef.current;
+      awaitingPermForRef.current = null;
+      if (target === "self") {
+        const vPath = verifiedApkPathRef.current;
+        if (vPath && verifiedPathsSetRef.current.has(vPath)) {
+          launchVerifiedApk(vPath);
+        } else if (pendingApksRef.current[config.slug]) {
+          void verifyAndLaunchPendingSelf(pendingApksRef.current[config.slug]);
+        }
+      } else {
+        const vPath = sisterVerifiedApkPathRef.current;
+        const app = sisters.find((s) => s.slug === target);
+        if (vPath && verifiedPathsSetRef.current.has(vPath)) {
+          launchSisterApk(vPath);
+        } else if (app && pendingApksRef.current[target]) {
+          void verifyAndLaunchPendingSister(app, pendingApksRef.current[target]);
+        }
+      }
+    };
+
+    const onPermChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ allowed?: boolean }>).detail;
+      handlePermReturn(typeof detail?.allowed === "boolean" ? detail.allowed : undefined);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") handlePermReturn();
+    };
+    const onFocus = () => handlePermReturn();
+
+    window.addEventListener("android-install-permission-changed", onPermChanged);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("android-install-permission-changed", onPermChanged);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onFocus);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isWeb, os, appVersion, config.slug]);
 
   const AppMark = config.AppMark;
   const repoUrl = repoUrlFor(config.repoSlug);
@@ -171,6 +296,7 @@ export function SettingsView({
         command: null,
       });
     } else if (res === "needs_permission") {
+      setInstallPermAllowed(false);
       setNeedsInstallPerm(true);
       setUpdateInstallError(null);
     } else {
@@ -178,8 +304,79 @@ export function SettingsView({
     }
   }
 
+  function launchSisterApk(apkPath: string) {
+    const res = installAndroidApk(apkPath);
+    if (res === "started") {
+      setSisterNeedsInstallPerm(false);
+      setSisterError(null);
+      setSisterInstallResult({
+        status: "launched_installer",
+        message: "Verified APK opened in the Android installer.",
+        file_path: apkPath,
+        command: null,
+      });
+    } else if (res === "needs_permission") {
+      setInstallPermAllowed(false);
+      setSisterNeedsInstallPerm(true);
+      setSisterError(null);
+    } else {
+      setSisterError(res.replace(/^error:/, "") || "Could not launch APK installer.");
+    }
+  }
+
+  async function verifyAndLaunchPendingSelf(pending: PendingAndroidApk) {
+    if (updatingApp) return;
+    setUpdatingApp(true);
+    setUpdateInstallError(null);
+    setUpdateInstallResult(null);
+    setNeedsInstallPerm(false);
+    setUpdateProgress({ phase: "Verifying signature", done: 0, total: 0 });
+    try {
+      await invoke("verify_downloaded_update", {
+        filePath: pending.filePath,
+        sumsText: pending.sumsText,
+        sigB64: pending.sigB64,
+        assetName: pending.assetName,
+        slug: config.slug,
+      });
+    } catch (err) {
+      deleteAndroidUpdateFile(pending.filePath);
+      setVerifiedApkPath(null);
+      refreshPendingAndInstalled();
+      setUpdateInstallError(String(err));
+      setUpdatingApp(false);
+      return;
+    }
+    verifiedPathsSetRef.current.add(pending.filePath);
+    setVerifiedApkPath(pending.filePath);
+    launchVerifiedApk(pending.filePath);
+    setUpdatingApp(false);
+  }
+
+  function discardPendingApk(pending: PendingAndroidApk) {
+    deleteAndroidUpdateFile(pending.filePath);
+    if (verifiedApkPath === pending.filePath) {
+      setVerifiedApkPath(null);
+      setNeedsInstallPerm(false);
+      setUpdateInstallResult(null);
+    }
+    if (sisterVerifiedApkPath === pending.filePath) {
+      setSisterVerifiedApkPath(null);
+      setSisterNeedsInstallPerm(false);
+      setSisterInstallResult(null);
+    }
+    if (awaitingPermForRef.current === (pending.slug === config.slug ? "self" : pending.slug)) {
+      awaitingPermForRef.current = null;
+    }
+    refreshPendingAndInstalled();
+  }
+
   async function handleDownloadAndUpdate() {
     if (updatingApp || updateResult?.status !== "available") return;
+    if (os === "android" && pendingSelfApk?.tag === updateResult.tag) {
+      await verifyAndLaunchPendingSelf(pendingSelfApk);
+      return;
+    }
     setUpdatingApp(true);
     setUpdateInstallError(null);
     setUpdateInstallResult(null);
@@ -195,7 +392,8 @@ export function SettingsView({
         return;
       }
       try {
-        const downloaded = await downloadAndroidUpdate(
+        const downloaded = await downloadAndroidReleaseApk(
+          config.slug,
           updateResult.tag,
           assetName,
           setUpdateProgress
@@ -211,13 +409,17 @@ export function SettingsView({
             sumsText: downloaded.sumsText,
             sigB64: downloaded.sigB64,
             assetName,
+            slug: config.slug,
           });
         } catch (err) {
           deleteAndroidUpdateFile(downloaded.filePath);
+          refreshPendingAndInstalled();
           setUpdateInstallError(String(err));
           return;
         }
+        verifiedPathsSetRef.current.add(downloaded.filePath);
         setVerifiedApkPath(downloaded.filePath);
+        refreshPendingAndInstalled();
         launchVerifiedApk(downloaded.filePath);
       } finally {
         setUpdatingApp(false);
@@ -241,6 +443,157 @@ export function SettingsView({
     } finally {
       window.clearInterval(pollTimer);
       setUpdatingApp(false);
+    }
+  }
+
+  async function openSisterModal(app: FamilyAppEntry, skipFetch = false) {
+    setSisterModalApp(app);
+    setSisterError(null);
+    setSisterInstallResult(null);
+    setSisterVerifiedApkPath(null);
+    setSisterNeedsInstallPerm(false);
+    setSisterCopiedCommand(false);
+    setSisterProgress({ phase: "", done: 0, total: 0 });
+    setSisterRelease(null);
+    if (skipFetch) {
+      setSisterLoadingRelease(false);
+      return;
+    }
+    setSisterLoadingRelease(true);
+    const result = await fetchLatestRelease(app.repoSlug);
+    setSisterRelease(result);
+    setSisterLoadingRelease(false);
+  }
+
+  async function verifyAndLaunchPendingSister(app: FamilyAppEntry, pending: PendingAndroidApk) {
+    if (sisterInstalling) return;
+    setSisterInstalling(true);
+    setSisterError(null);
+    setSisterInstallResult(null);
+    setSisterNeedsInstallPerm(false);
+    setSisterProgress({ phase: "Verifying signature", done: 0, total: 0 });
+    try {
+      await invoke("verify_downloaded_update", {
+        filePath: pending.filePath,
+        sumsText: pending.sumsText,
+        sigB64: pending.sigB64,
+        assetName: pending.assetName,
+        slug: app.slug,
+      });
+    } catch (err) {
+      deleteAndroidUpdateFile(pending.filePath);
+      setSisterVerifiedApkPath(null);
+      refreshPendingAndInstalled();
+      setSisterError(String(err));
+      setSisterInstalling(false);
+      return;
+    }
+    verifiedPathsSetRef.current.add(pending.filePath);
+    setSisterVerifiedApkPath(pending.filePath);
+    launchSisterApk(pending.filePath);
+    setSisterInstalling(false);
+  }
+
+  async function handleInstallSisterApp() {
+    if (!sisterModalApp || sisterInstalling) return;
+    const app = sisterModalApp;
+    if (os === "android" && pendingApks[app.slug]) {
+      await verifyAndLaunchPendingSister(app, pendingApks[app.slug]);
+      return;
+    }
+    if (sisterRelease?.status !== "ok") return;
+
+    setSisterInstalling(true);
+    setSisterError(null);
+    setSisterInstallResult(null);
+    setSisterNeedsInstallPerm(false);
+    setSisterCopiedCommand(false);
+    setSisterProgress({ phase: "Preparing download", done: 0, total: 0 });
+
+    if (os === "android") {
+      const assetName = expectedAndroidAssetName(sisterRelease.tag, arch, app.slug);
+      if (!assetName) {
+        setSisterInstalling(false);
+        setSisterError("No compatible Android APK found for this device architecture.");
+        return;
+      }
+      try {
+        const downloaded = await downloadAndroidReleaseApk(
+          app.slug,
+          sisterRelease.tag,
+          assetName,
+          setSisterProgress
+        );
+        if (!downloaded.ok) {
+          setSisterError(downloaded.error || "Could not download app.");
+          return;
+        }
+        setSisterProgress({ phase: "Verifying signature", done: 0, total: 0 });
+        try {
+          await invoke("verify_downloaded_update", {
+            filePath: downloaded.filePath,
+            sumsText: downloaded.sumsText,
+            sigB64: downloaded.sigB64,
+            assetName,
+            slug: app.slug,
+          });
+        } catch (err) {
+          deleteAndroidUpdateFile(downloaded.filePath);
+          refreshPendingAndInstalled();
+          setSisterError(String(err));
+          return;
+        }
+        verifiedPathsSetRef.current.add(downloaded.filePath);
+        setSisterVerifiedApkPath(downloaded.filePath);
+        refreshPendingAndInstalled();
+        launchSisterApk(downloaded.filePath);
+      } finally {
+        setSisterInstalling(false);
+      }
+      return;
+    }
+
+    const pollTimer = window.setInterval(() => {
+      invoke<AndroidUpdateProgress>("get_update_progress")
+        .then(setSisterProgress)
+        .catch(() => {});
+    }, 150);
+
+    try {
+      const result = await invoke<UpdateInstallResult>("install_sister_app", {
+        slug: app.slug,
+        tag: sisterRelease.tag,
+      });
+      setSisterInstallResult(result);
+      refreshPendingAndInstalled();
+    } catch (err) {
+      setSisterError(String(err));
+    } finally {
+      window.clearInterval(pollTimer);
+      setSisterInstalling(false);
+    }
+  }
+
+  async function handleLaunchSister(app: FamilyAppEntry) {
+    setSisterLaunchError((prev) => {
+      if (!prev[app.slug]) return prev;
+      const next = { ...prev };
+      delete next[app.slug];
+      return next;
+    });
+    if (os === "android") {
+      if (!launchAndroidApp(app.androidPackage)) {
+        setSisterLaunchError((prev) => ({
+          ...prev,
+          [app.slug]: `Could not open ${app.name}.`,
+        }));
+      }
+      return;
+    }
+    try {
+      await invoke("launch_sister_app", { slug: app.slug });
+    } catch (err) {
+      setSisterLaunchError((prev) => ({ ...prev, [app.slug]: String(err) }));
     }
   }
 
@@ -621,6 +974,52 @@ export function SettingsView({
               ))}
           </div>
 
+          {!isWeb && os === "android" && pendingSelfApk && (
+            <div className="setting-row setting-subrow is-wrap pending-apk-row">
+              <div className="setting-copy">
+                <span className="setting-title">
+                  Downloaded {pendingSelfApk.tag} ready to install
+                </span>
+                {!installPermAllowed && (
+                  <span className="setting-sub is-wrap">
+                    Allow installing unknown apps for {config.appName} to finish installing.
+                  </span>
+                )}
+              </div>
+              <div className="pending-apk-actions">
+                <button
+                  type="button"
+                  className="m3-btn m3-btn-text"
+                  disabled={updatingApp}
+                  onClick={() => discardPendingApk(pendingSelfApk)}
+                >
+                  Discard
+                </button>
+                {!installPermAllowed && (
+                  <button
+                    type="button"
+                    className="m3-btn m3-btn-tonal"
+                    onClick={() => {
+                      awaitingPermForRef.current = "self";
+                      setVerifiedApkPath(pendingSelfApk.filePath);
+                      openAndroidInstallSettings();
+                    }}
+                  >
+                    Allow installs
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="m3-btn m3-btn-filled"
+                  disabled={updatingApp}
+                  onClick={() => void verifyAndLaunchPendingSelf(pendingSelfApk)}
+                >
+                  {updatingApp ? "Verifying…" : "Install APK"}
+                </button>
+              </div>
+            </div>
+          )}
+
           {!isWeb && updateResult?.status === "error" && (
             <div className="setting-row setting-subrow is-wrap update-error-row">
               <p className="danger-note update-error-note">{updateResult.message}</p>
@@ -706,6 +1105,71 @@ export function SettingsView({
               Open
             </button>
           </div>
+        </section>
+
+        <section className="settings-group">
+          <h2 className="settings-heading">More apps</h2>
+          {sisters.map((app) => {
+            const installed = !isWeb && installedSisters.includes(app.slug);
+            const pendingApk = !isWeb && os === "android" ? pendingApks[app.slug] ?? null : null;
+            const launchErr = sisterLaunchError[app.slug];
+            return (
+              <div key={app.slug}>
+                <div className="setting-row is-inline-action">
+                  <div className="about-brand">
+                    <FamilyAppMark slug={app.slug} className="about-app-icon" />
+                    <div className="setting-copy">
+                      <span className="setting-title">{app.name}</span>
+                      <span className="setting-sub is-wrap">
+                        {pendingApk
+                          ? `Downloaded ${pendingApk.tag} · Ready to install`
+                          : app.shortDesc}
+                      </span>
+                    </div>
+                  </div>
+                  {isWeb ? (
+                    <button
+                      type="button"
+                      className="m3-btn m3-btn-tonal"
+                      onClick={() => onOpenUrl(app.webUrl)}
+                    >
+                      <ExternalLinkIcon className="btn-glyph" />
+                      Open
+                    </button>
+                  ) : installed ? (
+                    <button
+                      type="button"
+                      className="m3-btn m3-btn-tonal"
+                      onClick={() => void handleLaunchSister(app)}
+                    >
+                      Open
+                    </button>
+                  ) : os === "android" && pendingApk ? (
+                    <button
+                      type="button"
+                      className="m3-btn m3-btn-filled"
+                      onClick={() => void openSisterModal(app, true)}
+                    >
+                      Install APK
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="m3-btn m3-btn-tonal"
+                      onClick={() => void openSisterModal(app, false)}
+                    >
+                      Get
+                    </button>
+                  )}
+                </div>
+                {launchErr && (
+                  <div className="setting-row setting-subrow is-wrap">
+                    <p className="danger-note update-error-note">{launchErr}</p>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </section>
       </div>
 
@@ -807,21 +1271,36 @@ export function SettingsView({
               <ExternalLinkIcon className="btn-glyph" />
               Open release
             </button>
-            {needsInstallPerm && verifiedApkPath ? (
+            {os === "android" && (verifiedApkPath || pendingSelfApk?.tag === updateResult.tag) ? (
               <>
-                <button
-                  type="button"
-                  className="m3-btn m3-btn-tonal"
-                  onClick={() => openAndroidInstallSettings()}
-                >
-                  Allow installs
-                </button>
+                {(needsInstallPerm || !installPermAllowed) && (
+                  <button
+                    type="button"
+                    className="m3-btn m3-btn-tonal"
+                    onClick={() => {
+                      awaitingPermForRef.current = "self";
+                      if (!verifiedApkPath && pendingSelfApk) {
+                        setVerifiedApkPath(pendingSelfApk.filePath);
+                      }
+                      openAndroidInstallSettings();
+                    }}
+                  >
+                    Allow installs
+                  </button>
+                )}
                 <button
                   type="button"
                   className="m3-btn m3-btn-filled"
-                  onClick={() => launchVerifiedApk(verifiedApkPath)}
+                  disabled={updatingApp}
+                  onClick={() => {
+                    if (verifiedApkPath && verifiedPathsSetRef.current.has(verifiedApkPath)) {
+                      launchVerifiedApk(verifiedApkPath);
+                    } else if (pendingSelfApk) {
+                      void verifyAndLaunchPendingSelf(pendingSelfApk);
+                    }
+                  }}
                 >
-                  Install now
+                  {updatingApp ? "Verifying…" : "Install APK"}
                 </button>
               </>
             ) : !updateInstallResult ? (
@@ -831,7 +1310,217 @@ export function SettingsView({
                 disabled={updatingApp}
                 onClick={() => void handleDownloadAndUpdate()}
               >
-                {updatingApp ? "Updating…" : "Download & update"}
+                {updatingApp
+                  ? "Updating…"
+                  : os === "android" && pendingSelfApk?.tag === updateResult.tag
+                    ? "Install downloaded APK"
+                    : "Download & update"}
+              </button>
+            ) : null}
+          </div>
+        </Modal>
+      )}
+
+      {!isWeb && sisterModalApp && (
+        <Modal
+          ariaLabel={sisterModalApp.name}
+          onClose={() => {
+            if (!sisterInstalling) setSisterModalApp(null);
+          }}
+        >
+          <div className="sister-modal-header">
+            <FamilyAppMark slug={sisterModalApp.slug} className="about-app-icon" />
+            <div className="setting-copy">
+              <h2 className="dialog-title">{sisterModalApp.name}</h2>
+              <p className="dialog-sub">{sisterModalApp.shortDesc}</p>
+            </div>
+          </div>
+
+          {sisterLoadingRelease && (
+            <p className="muted-sm">Checking latest release…</p>
+          )}
+
+          {sisterRelease?.status === "ok" && (
+            <>
+              <p className="dialog-sub tabular">
+                v{sisterRelease.latestVersion}
+                {sisterRelease.publishedAt
+                  ? ` · ${new Date(sisterRelease.publishedAt).toLocaleDateString("en-US", {
+                      year: "numeric",
+                      month: "short",
+                      day: "numeric",
+                    })}`
+                  : ""}
+              </p>
+              {sisterRelease.notes && <pre className="update-notes">{sisterRelease.notes}</pre>}
+            </>
+          )}
+
+          {sisterRelease?.status === "error" && !sisterPendingApk && (
+            <p className="danger-note">{sisterRelease.message}</p>
+          )}
+
+          {sisterInstalling && (
+            <div className="update-progress-box" role="status">
+              <div className="update-progress-meta tabular">
+                <span>{sisterProgress.phase || "Downloading app"}</span>
+                {sisterProgress.total > 0 && (
+                  <span>
+                    {formatBytes(sisterProgress.done)} / {formatBytes(sisterProgress.total)}
+                  </span>
+                )}
+              </div>
+              <div className="m3-linear-track">
+                <div
+                  className={`m3-linear-bar ${sisterProgress.total > 0 ? "" : "is-indeterminate"}`}
+                  style={
+                    sisterProgress.total > 0
+                      ? {
+                          width: `${Math.min(100, (sisterProgress.done / sisterProgress.total) * 100)}%`,
+                        }
+                      : undefined
+                  }
+                />
+              </div>
+            </div>
+          )}
+
+          {sisterError && <p className="danger-note">{sisterError}</p>}
+
+          {os === "android" && (sisterNeedsInstallPerm || (sisterPendingApk && !installPermAllowed)) && (
+            <div className="update-status-box">
+              <p className="muted-sm">
+                Downloaded {sisterPendingApk?.tag ?? ""} ready to install. Allow installing unknown
+                apps for {config.appName}, then tap Install APK.
+              </p>
+            </div>
+          )}
+
+          {sisterInstallResult && (
+            <div className="update-status-box">
+              <p className="muted-sm">{sisterInstallResult.message}</p>
+              {sisterInstallResult.command && (
+                <div className="update-cmd-row">
+                  <code className="update-cmd-code">{sisterInstallResult.command}</code>
+                  {onCopyText && (
+                    <button
+                      type="button"
+                      className="m3-btn m3-btn-tonal"
+                      onClick={() => {
+                        void onCopyText(sisterInstallResult.command!).then((ok) => {
+                          if (ok) setSisterCopiedCommand(true);
+                        });
+                      }}
+                    >
+                      {sisterCopiedCommand ? (
+                        <CheckIcon className="btn-glyph" />
+                      ) : (
+                        <CopyIcon className="btn-glyph" />
+                      )}
+                      {sisterCopiedCommand ? "Copied" : "Copy"}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="m3-btn m3-btn-text"
+              disabled={sisterInstalling}
+              onClick={() => setSisterModalApp(null)}
+            >
+              {sisterInstallResult ? "Close" : "Later"}
+            </button>
+            <button
+              type="button"
+              className="m3-btn m3-btn-outlined"
+              disabled={sisterInstalling}
+              onClick={() =>
+                onOpenUrl(
+                  sisterRelease?.status === "ok"
+                    ? sisterRelease.url
+                    : releasesUrlFor(sisterModalApp.repoSlug)
+                )
+              }
+            >
+              <ExternalLinkIcon className="btn-glyph" />
+              Open release
+            </button>
+            {os === "android" ? (
+              sisterPendingApk || sisterVerifiedApkPath ? (
+                <>
+                  {sisterPendingApk && !sisterInstalling && (
+                    <button
+                      type="button"
+                      className="m3-btn m3-btn-text"
+                      onClick={() => discardPendingApk(sisterPendingApk)}
+                    >
+                      Discard
+                    </button>
+                  )}
+                  {(sisterNeedsInstallPerm || !installPermAllowed) && (
+                    <button
+                      type="button"
+                      className="m3-btn m3-btn-tonal"
+                      onClick={() => {
+                        awaitingPermForRef.current = sisterModalApp.slug;
+                        if (!sisterVerifiedApkPath && sisterPendingApk) {
+                          setSisterVerifiedApkPath(sisterPendingApk.filePath);
+                        }
+                        openAndroidInstallSettings();
+                      }}
+                    >
+                      Allow installs
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="m3-btn m3-btn-filled"
+                    disabled={sisterInstalling}
+                    onClick={() => {
+                      if (
+                        sisterVerifiedApkPath &&
+                        verifiedPathsSetRef.current.has(sisterVerifiedApkPath)
+                      ) {
+                        launchSisterApk(sisterVerifiedApkPath);
+                      } else if (sisterPendingApk) {
+                        void verifyAndLaunchPendingSister(sisterModalApp, sisterPendingApk);
+                      }
+                    }}
+                  >
+                    {sisterInstalling ? "Verifying…" : "Install APK"}
+                  </button>
+                </>
+              ) : sisterRelease?.status === "ok" ? (
+                <button
+                  type="button"
+                  className="m3-btn m3-btn-filled"
+                  disabled={sisterInstalling}
+                  onClick={() => void handleInstallSisterApp()}
+                >
+                  {sisterInstalling ? "Downloading…" : "Download & install"}
+                </button>
+              ) : null
+            ) : sisterInstallResult?.status === "installed" ||
+              installedSisters.includes(sisterModalApp.slug) ? (
+              <button
+                type="button"
+                className="m3-btn m3-btn-filled"
+                onClick={() => void handleLaunchSister(sisterModalApp)}
+              >
+                Open
+              </button>
+            ) : !sisterInstallResult && sisterRelease?.status === "ok" ? (
+              <button
+                type="button"
+                className="m3-btn m3-btn-filled"
+                disabled={sisterInstalling}
+                onClick={() => void handleInstallSisterApp()}
+              >
+                {sisterInstalling ? "Installing…" : "Download & install"}
               </button>
             ) : null}
           </div>
