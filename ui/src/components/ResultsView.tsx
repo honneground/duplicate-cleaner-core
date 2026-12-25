@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { FormatGroup } from "../appConfig.ts";
 import {
@@ -20,7 +20,14 @@ import {
 import { KeepRuleModal } from "./KeepRuleModal.tsx";
 import { M3Select } from "./M3Select.tsx";
 import { Modal } from "./Modal.tsx";
-import { formatKeepRuleSummary, toggle, type KeepRuleConfig, type Photo } from "../rules.ts";
+import {
+  formatKeepRuleSummary,
+  keepOnly,
+  toggle,
+  type KeepRuleConfig,
+  type Photo,
+} from "../rules.ts";
+import { useVirtualRows } from "../useVirtualRows.ts";
 import {
   formatBytes,
   formatDate,
@@ -33,7 +40,23 @@ import {
 } from "../types.ts";
 import { getWebThumbnail } from "../webEngine.ts";
 
+const MAX_CACHED_THUMBS = 400;
 const thumbCache = new Map<number, string>();
+
+function rememberThumb(id: number, url: string) {
+  thumbCache.delete(id);
+  thumbCache.set(id, url);
+  if (thumbCache.size > MAX_CACHED_THUMBS) {
+    const oldest = thumbCache.keys().next().value;
+    if (oldest !== undefined) thumbCache.delete(oldest);
+  }
+}
+
+type ResultRow =
+  | { key: string; kind: "head"; group: Photo[]; index: number }
+  | { key: string; kind: "item"; group: Photo[]; item: Photo; last: boolean };
+
+const ROW_ESTIMATES = { head: 63, item: 64 };
 
 type FileCategoryInfo = {
   categoryId: string;
@@ -147,7 +170,7 @@ function GroupThumb({
       : invoke<string>("get_thumbnail", { id: photoId });
     loader
       .then((url) => {
-        if (url) thumbCache.set(photoId, url);
+        if (url) rememberThumb(photoId, url);
         if (alive && url) setSrc(url);
       })
       .catch(() => {
@@ -223,7 +246,7 @@ function AudioGroupThumb({
     let alive = true;
     invoke<string>("get_thumbnail", { id: photoId })
       .then((url) => {
-        if (url) thumbCache.set(photoId, url);
+        if (url) rememberThumb(photoId, url);
         if (alive && url) setSrc(url);
       })
       .catch(() => {
@@ -262,6 +285,7 @@ type ResultsViewProps = {
   readOnly?: boolean;
   supportsVisualThumbnails: boolean;
   supportsAudioPreview?: boolean;
+  detailsLabel?: string;
   audioMeta?: AudioMetadata | null;
   audioSrc?: string | null;
   formatGroups: FormatGroup[];
@@ -291,6 +315,7 @@ export function ResultsView({
   readOnly = false,
   supportsVisualThumbnails,
   supportsAudioPreview = false,
+  detailsLabel,
   audioMeta = null,
   audioSrc = null,
   formatGroups,
@@ -331,19 +356,73 @@ export function ResultsView({
   }, []);
 
   const groupBytes = (g: Photo[]) => g.reduce((sum, p) => sum + (checked.has(p.id) ? p.size : 0), 0);
-  const sortKey = (g: Photo[]) => {
-    if (sort === 0) return g.length;
-    if (sort === 1) return g.reduce((max, p) => Math.max(max, p.size), 0);
-    return groupBytes(g);
-  };
 
-  const ordered = [...groups].sort((a, b) => sortKey(b) - sortKey(a));
-  const query = search.trim().toLowerCase();
-  const filtered = query
-    ? ordered.filter((g) => g.some((p) => formatPath(p.path).toLowerCase().includes(query)))
-    : ordered;
+  // "Reclaimable" uses the selection at the time of sorting: groups must not jump away from the
+  // pointer while boxes are being ticked.
+  const checkedRef = useRef(checked);
+  checkedRef.current = checked;
+  const ordered = useMemo(() => {
+    const reclaimable = (g: Photo[]) =>
+      g.reduce((sum, p) => sum + (checkedRef.current.has(p.id) ? p.size : 0), 0);
+    const largest = (g: Photo[]) => g.reduce((max, p) => Math.max(max, p.size), 0);
+    const key = sort === 0 ? (g: Photo[]) => g.length : sort === 1 ? largest : reclaimable;
+    return groups
+      .map((group) => ({ group, key: key(group) }))
+      .sort((a, b) => b.key - a.key)
+      .map((entry) => entry.group);
+  }, [groups, sort, rule]);
 
-  const totalBytes = ordered.flat().reduce((sum, p) => sum + (checked.has(p.id) ? p.size : 0), 0);
+  const query = useDeferredValue(search.trim().toLowerCase());
+  const filtered = useMemo(
+    () =>
+      query
+        ? ordered.filter((g) => g.some((p) => formatPath(p.path).toLowerCase().includes(query)))
+        : ordered,
+    [ordered, query]
+  );
+  const rows = useMemo(() => {
+    const out: ResultRow[] = [];
+    filtered.forEach((group, index) => {
+      out.push({ key: `g${group[0].id}`, kind: "head", group, index });
+      group.forEach((item, i) => {
+        out.push({ key: `i${item.id}`, kind: "item", group, item, last: i === group.length - 1 });
+      });
+    });
+    return out;
+  }, [filtered]);
+  const { scrollRef, measureRef, start, end, paddingTop, paddingBottom } = useVirtualRows(
+    rows,
+    ROW_ESTIMATES
+  );
+  useLayoutEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [query, sort, scrollRef]);
+
+  const totalBytes = useMemo(
+    () => groups.reduce((sum, g) => sum + groupBytes(g), 0),
+    [groups, checked]
+  );
+
+  const activeGroup = useMemo(
+    () => (activePhoto ? groups.find((g) => g.some((p) => p.id === activePhoto.id)) : undefined),
+    [groups, activePhoto]
+  );
+  const canKeepOnly = Boolean(activeGroup && !activeGroup.some((p) => p.protected));
+  const isOnlyKept = Boolean(
+    activeGroup?.every((p) => (p.id === activePhoto?.id ? !checked.has(p.id) : checked.has(p.id)))
+  );
+  const keepOnlyButton =
+    canKeepOnly && activeGroup && activePhoto ? (
+      <button
+        type="button"
+        className="m3-btn m3-btn-tonal full-w"
+        disabled={isOnlyKept}
+        onClick={() => onSelectionChange(keepOnly(activeGroup, activePhoto, checked))}
+      >
+        <CheckIcon className="btn-glyph" />
+        {isOnlyKept ? "Only copy kept" : "Keep only this"}
+      </button>
+    ) : null;
 
   const renderInspectorDetails = () => {
     if (!activePhoto) return null;
@@ -427,6 +506,12 @@ export function ResultsView({
                 {formatWrappablePath(activePhoto.path)}
               </dd>
             </div>
+            {detailsLabel && activePhoto.details && (
+              <div>
+                <dt>{detailsLabel}</dt>
+                <dd>{activePhoto.details.join(", ") || "None"}</dd>
+              </div>
+            )}
             <div className="meta-pair">
               <div>
                 <dt>Created</dt>
@@ -513,7 +598,7 @@ export function ResultsView({
       </header>
 
       <div className="results-split">
-        <section className="results-list" aria-label="Duplicate groups">
+        <section className="results-list" aria-label="Duplicate groups" ref={scrollRef}>
           {groups.length === 0 && (
             <div className="empty-pane">
               <CheckIcon className="empty-glyph" />
@@ -535,125 +620,143 @@ export function ResultsView({
             </div>
           )}
 
-          {filtered.map((group, idx) => {
-            const firstCat = resolveFileCategory(group[0].name, formatGroups);
-            return (
-              <article className="group-card" key={group[0].id}>
-                <header className="group-head">
-                  <div className="group-head-left">
-                    {supportsVisualThumbnails ? (
-                      <GroupThumb
-                        photoId={group[0].id}
-                        alt={group[0].name}
-                        isWeb={isWeb}
-                        onClick={() => {
-                          onSelectPhoto(group[0]);
-                          if (isCompact) setSheetOpen(true);
-                        }}
-                      />
-                    ) : supportsAudioPreview ? (
-                      <AudioGroupThumb
-                        photoId={group[0].id}
-                        alt={group[0].name}
-                        isWeb={isWeb}
-                        category={firstCat}
-                        onClick={() => {
-                          onSelectPhoto(group[0]);
-                          if (isCompact) setSheetOpen(true);
-                        }}
-                      />
-                    ) : (
+          <div style={{ paddingTop, paddingBottom }}>
+            {rows.slice(start, end).map((row) => {
+              const { group } = row;
+              if (row.kind === "head") {
+                const firstCat = resolveFileCategory(group[0].name, formatGroups);
+                return (
+                  <div
+                    key={row.key}
+                    ref={measureRef}
+                    data-row-key={row.key}
+                    className="group-row is-head"
+                  >
+                    <header className="group-head">
+                      <div className="group-head-left">
+                        {supportsVisualThumbnails ? (
+                          <GroupThumb
+                            photoId={group[0].id}
+                            alt={group[0].name}
+                            isWeb={isWeb}
+                            onClick={() => {
+                              onSelectPhoto(group[0]);
+                              if (isCompact) setSheetOpen(true);
+                            }}
+                          />
+                        ) : supportsAudioPreview ? (
+                          <AudioGroupThumb
+                            photoId={group[0].id}
+                            alt={group[0].name}
+                            isWeb={isWeb}
+                            category={firstCat}
+                            onClick={() => {
+                              onSelectPhoto(group[0]);
+                              if (isCompact) setSheetOpen(true);
+                            }}
+                          />
+                        ) : (
+                          <button
+                            type="button"
+                            className={`group-thumb file-badge-thumb file-cat-${firstCat.categoryId}`}
+                            aria-label={`Inspect ${group[0].name}`}
+                            onClick={() => {
+                              onSelectPhoto(group[0]);
+                              if (isCompact) setSheetOpen(true);
+                            }}
+                          >
+                            <CategoryGlyph categoryId={firstCat.categoryId} className="file-badge-glyph" />
+                            <span className="file-badge-ext">{firstCat.extLabel}</span>
+                          </button>
+                        )}
+                        <div className="group-title-stack">
+                          <span className="group-title">
+                            Group {row.index + 1} · {group.length} copies
+                          </span>
+                          <span className="group-sub tabular">
+                            {supportsVisualThumbnails && group[0].width > 0 && group[0].height > 0
+                              ? `${group[0].width} × ${group[0].height}`
+                              : `${formatBytes(group[0].size)} each`}
+                          </span>
+                        </div>
+                      </div>
+                      <span className="tabular">{formatBytes(groupBytes(group))}</span>
+                    </header>
+                  </div>
+                );
+              }
+              const { item } = row;
+              const isChecked = checked.has(item.id);
+              const isLastKeeper =
+                !isChecked && group.every((other) => other.id === item.id || checked.has(other.id));
+              const isActive = activePhoto?.id === item.id;
+              const display = splitPathDisplay(item.path);
+              const parentDisplay = display.parent || display.full;
+
+              return (
+                <div
+                  key={row.key}
+                  ref={measureRef}
+                  data-row-key={row.key}
+                  className={`group-row is-item ${row.last ? "is-last" : ""}`}
+                >
+                  <div className={`item-row ${isActive ? "is-active" : ""}`}>
+                    <input
+                      type="checkbox"
+                      className="m3-checkbox"
+                      aria-label={`Mark ${item.name} for removal`}
+                      disabled={item.protected || isLastKeeper}
+                      checked={isChecked}
+                      onChange={() => onSelectionChange(toggle(group, item, checked))}
+                    />
+                    <div className="item-main">
                       <button
                         type="button"
-                        className={`group-thumb file-badge-thumb file-cat-${firstCat.categoryId}`}
-                        aria-label={`Inspect ${group[0].name}`}
+                        className="item-select"
                         onClick={() => {
-                          onSelectPhoto(group[0]);
+                          onSelectPhoto(item);
                           if (isCompact) setSheetOpen(true);
                         }}
                       >
-                        <CategoryGlyph categoryId={firstCat.categoryId} className="file-badge-glyph" />
-                        <span className="file-badge-ext">{firstCat.extLabel}</span>
+                        <span className="item-name">{item.name}</span>
+                        <span className="item-path" title={display.full}>
+                          {formatWrappablePath(parentDisplay)}
+                        </span>
                       </button>
-                    )}
-                    <div className="group-title-stack">
-                      <span className="group-title">
-                        Group {idx + 1} · {group.length} copies
-                      </span>
-                      <span className="group-sub tabular">
-                        {supportsVisualThumbnails && group[0].width > 0 && group[0].height > 0
-                          ? `${group[0].width} × ${group[0].height}`
-                          : `${formatBytes(group[0].size)} each`}
-                      </span>
-                    </div>
-                  </div>
-                  <span className="tabular">{formatBytes(groupBytes(group))}</span>
-                </header>
-
-                {group.map((item) => {
-                  const isChecked = checked.has(item.id);
-                  const isLastKeeper =
-                    !isChecked && group.every((other) => other.id === item.id || checked.has(other.id));
-                  const isActive = activePhoto?.id === item.id;
-                  const display = splitPathDisplay(item.path);
-                  const parentDisplay = display.parent || display.full;
-
-                  return (
-                    <div className={`item-row ${isActive ? "is-active" : ""}`} key={item.id}>
-                      <input
-                        type="checkbox"
-                        className="m3-checkbox"
-                        aria-label={`Mark ${item.name} for removal`}
-                        disabled={item.protected || isLastKeeper}
-                        checked={isChecked}
-                        onChange={() => onSelectionChange(toggle(group, item, checked))}
-                      />
-                      <div className="item-main">
-                        <button
-                          type="button"
-                          className="item-select"
-                          onClick={() => {
-                            onSelectPhoto(item);
-                            if (isCompact) setSheetOpen(true);
-                          }}
+                      <div className="item-meta">
+                        <span
+                          className={`m3-tag ${
+                            item.protected ? "is-locked" : isChecked ? "is-move" : "is-keep"
+                          }`}
                         >
-                          <span className="item-name">{item.name}</span>
-                          <span className="item-path" title={display.full}>
-                            {formatWrappablePath(parentDisplay)}
-                          </span>
-                        </button>
-                        <div className="item-meta">
-                          <span
-                            className={`m3-tag ${
-                              item.protected ? "is-locked" : isChecked ? "is-move" : "is-keep"
-                            }`}
-                          >
-                            {item.protected ? "Library" : isChecked ? "Remove" : "Keep"}
-                          </span>
-                          <span className="item-size tabular">{formatBytes(item.size)}</span>
-                        </div>
+                          {item.protected ? "Library" : isChecked ? "Remove" : "Keep"}
+                        </span>
+                        <span className="item-size tabular">{formatBytes(item.size)}</span>
                       </div>
                     </div>
-                  );
-                })}
-              </article>
-            );
-          })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </section>
 
         {!isCompact && activePhoto && (
           <aside className="inspector" aria-label="Selected file">
             <div className="inspector-scroll">{renderInspectorDetails()}</div>
-            {supportsOpenFolder && (
+            {(supportsOpenFolder || keepOnlyButton) && (
               <div className="inspector-actions">
-                <button
-                  type="button"
-                  className="m3-btn m3-btn-tonal full-w"
-                  onClick={() => onOpenFolder(activePhoto.path)}
-                >
-                  <FolderOpenIcon className="btn-glyph" />
-                  Open folder
-                </button>
+                {keepOnlyButton}
+                {supportsOpenFolder && (
+                  <button
+                    type="button"
+                    className="m3-btn m3-btn-tonal full-w"
+                    onClick={() => onOpenFolder(activePhoto.path)}
+                  >
+                    <FolderOpenIcon className="btn-glyph" />
+                    Open folder
+                  </button>
+                )}
               </div>
             )}
           </aside>
@@ -668,6 +771,7 @@ export function ResultsView({
         >
           <div className="inspector-modal-scroll">{renderInspectorDetails()}</div>
           <div className="inspector-modal-footer">
+            {keepOnlyButton}
             {supportsOpenFolder && (
               <button
                 type="button"
@@ -692,6 +796,7 @@ export function ResultsView({
       {ruleModalOpen && (
         <KeepRuleModal
           value={rule}
+          detailsLabel={detailsLabel}
           onClose={() => setRuleModalOpen(false)}
           onApply={(next) => {
             setRuleModalOpen(false);

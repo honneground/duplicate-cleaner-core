@@ -1,4 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { createPortal } from "react-dom";
 import { pushBackHandler } from "../backStack.ts";
 import { CheckIcon, ChevronDownIcon } from "./Icons.tsx";
@@ -126,6 +132,43 @@ export function M3Select<T extends string | number>({
     };
   }, [open, isMobile, options.length]);
 
+  useEffect(() => {
+    const menu = menuRef.current;
+    if (!open || !menu || (!isMobile && !pos)) return;
+    if (menu.contains(document.activeElement)) return;
+    const target =
+      menu.querySelector<HTMLElement>('[role="option"][aria-selected="true"]:not(:disabled)') ??
+      menu.querySelector<HTMLElement>('[role="option"]:not(:disabled)');
+    target?.focus();
+  }, [open, isMobile, pos]);
+
+  const onMenuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Tab" && !isMobile) {
+      setOpen(false);
+      triggerRef.current?.focus();
+      return;
+    }
+    const items = Array.from(
+      e.currentTarget.querySelectorAll<HTMLElement>('[role="option"]:not(:disabled)')
+    );
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLElement);
+    let next = -1;
+    if (e.key === "ArrowDown") next = (current + 1) % items.length;
+    else if (e.key === "ArrowUp") next = current <= 0 ? items.length - 1 : current - 1;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = items.length - 1;
+    else if (e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const letter = e.key.toLowerCase();
+      const order = [...items.slice(current + 1), ...items.slice(0, current + 1)];
+      const match = order.find((el) => el.textContent?.trim().toLowerCase().startsWith(letter));
+      if (match) next = items.indexOf(match);
+    }
+    if (next < 0) return;
+    e.preventDefault();
+    items[next].focus();
+  };
+
   const handleSelect = (next: T) => {
     setOpen(false);
     onChange(next);
@@ -147,6 +190,12 @@ export function M3Select<T extends string | number>({
         title={title}
         disabled={disabled}
         onClick={() => setOpen((prev) => !prev)}
+        onKeyDown={(e) => {
+          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
       >
         <span className="m3-select-label">{selected?.label ?? ""}</span>
         <ChevronDownIcon className="m3-select-chevron" />
@@ -159,7 +208,13 @@ export function M3Select<T extends string | number>({
           onClose={() => setOpen(false)}
         >
           <div className="m3-select-sheet-title">{ariaLabel}</div>
-          <div className="m3-select-sheet-list" role="listbox" aria-label={ariaLabel}>
+          <div
+            ref={menuRef}
+            className="m3-select-sheet-list"
+            role="listbox"
+            aria-label={ariaLabel}
+            onKeyDown={onMenuKeyDown}
+          >
             {options.map((opt) => {
               const active = opt.value === value;
               return (
@@ -167,6 +222,7 @@ export function M3Select<T extends string | number>({
                   key={String(opt.value)}
                   type="button"
                   role="option"
+                  tabIndex={-1}
                   aria-selected={active}
                   disabled={opt.disabled}
                   className={`m3-menu-item ${active ? "is-selected" : ""}`}
@@ -192,6 +248,7 @@ export function M3Select<T extends string | number>({
             className={`m3-menu ${pos.flipUp ? "is-flip-up" : ""}`}
             role="listbox"
             aria-label={ariaLabel}
+            onKeyDown={onMenuKeyDown}
             style={{
               top: pos.top !== undefined ? `${pos.top}px` : undefined,
               bottom: pos.bottom !== undefined ? `${pos.bottom}px` : undefined,
@@ -207,6 +264,7 @@ export function M3Select<T extends string | number>({
                   key={String(opt.value)}
                   type="button"
                   role="option"
+                  tabIndex={-1}
                   aria-selected={active}
                   disabled={opt.disabled}
                   className={`m3-menu-item ${active ? "is-selected" : ""}`}

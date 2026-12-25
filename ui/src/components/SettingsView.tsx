@@ -23,6 +23,7 @@ import { SegmentedControl } from "./SegmentedControl.tsx";
 import { Switch } from "./Switch.tsx";
 import { formatKeepRuleSummary } from "../rules.ts";
 import {
+  availableMatchOptions,
   createDefaultSettings,
   type AppSettings,
   type CleanupMode,
@@ -90,6 +91,7 @@ export function SettingsView({
 }: SettingsViewProps) {
   const [ruleModalOpen, setRuleModalOpen] = useState(false);
   const [formatsHelpOpen, setFormatsHelpOpen] = useState(false);
+  const [resetOpen, setResetOpen] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
@@ -255,6 +257,13 @@ export function SettingsView({
     update("enabledFormats", next);
   }
 
+  const webSkippedFormats =
+    isWeb && config.scanModes === "standard_and_fast" && settings.scanMode === "standard"
+      ? config.formatGroups.filter(
+          (g) => g.webStandardLimited && settings.enabledFormats.includes(g.id)
+        )
+      : [];
+
   return (
     <div className="view">
       <header className="view-header">
@@ -262,7 +271,7 @@ export function SettingsView({
         <button
           type="button"
           className="m3-btn m3-btn-text"
-          onClick={() => onChange(createDefaultSettings(config))}
+          onClick={() => setResetOpen(true)}
         >
           Reset
         </button>
@@ -353,6 +362,44 @@ export function SettingsView({
             </div>
           )}
 
+          {availableMatchOptions(config, settings, isWeb).map((option) => (
+            <div className="setting-row is-toggle-row" key={option.id}>
+              <div className="setting-copy">
+                <span className="setting-title">{option.title}</span>
+                <span className="setting-sub is-wrap">{option.description}</span>
+              </div>
+              <Switch
+                checked={settings.compareOptions.includes(option.id)}
+                ariaLabel={option.title}
+                onChange={(on) =>
+                  update(
+                    "compareOptions",
+                    on
+                      ? [...settings.compareOptions, option.id]
+                      : settings.compareOptions.filter((id) => id !== option.id)
+                  )
+                }
+              />
+            </div>
+          ))}
+
+          {!isWeb && os !== "android" && os !== "ios" && (
+            <div className="setting-row is-toggle-row">
+              <div className="setting-copy">
+                <span className="setting-title">Include hard links</span>
+                <span className="setting-sub is-wrap">
+                  Off (default): several names of one stored file are not listed as duplicates.
+                  Removing one would free no space.
+                </span>
+              </div>
+              <Switch
+                checked={settings.includeHardlinks}
+                ariaLabel="Include hard links"
+                onChange={(val) => update("includeHardlinks", val)}
+              />
+            </div>
+          )}
+
           {config.supportsMinSizeFilter && (
             <div className="setting-row is-inline-action">
               <span className="setting-title">Minimum file size</span>
@@ -413,6 +460,12 @@ export function SettingsView({
                 );
               })}
             </div>
+            {webSkippedFormats.length > 0 && (
+              <p className="muted-sm format-web-note">
+                Most browsers cannot decode {webSkippedFormats.map((g) => g.label).join(" or ")}, so
+                Standard mode skips those files here. Use Fast mode or the native app for them.
+              </p>
+            )}
           </div>
         </section>
 
@@ -785,6 +838,31 @@ export function SettingsView({
         </Modal>
       )}
 
+      {resetOpen && (
+        <Modal ariaLabel="Reset settings" onClose={() => setResetOpen(false)}>
+          <h2 className="dialog-title">Reset all settings?</h2>
+          <p className="muted-sm">
+            Theme, formats, keep rule and cleanup folder return to their defaults. Your files and
+            scan results are not affected.
+          </p>
+          <div className="dialog-actions">
+            <button type="button" className="m3-btn m3-btn-text" onClick={() => setResetOpen(false)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="m3-btn m3-btn-filled"
+              onClick={() => {
+                setResetOpen(false);
+                onChange(createDefaultSettings(config));
+              }}
+            >
+              Reset
+            </button>
+          </div>
+        </Modal>
+      )}
+
       {formatsHelpOpen && (
         <Modal ariaLabel={config.formatHelpTitle} onClose={() => setFormatsHelpOpen(false)}>
           <h2 className="dialog-title">{config.formatHelpTitle}</h2>
@@ -819,6 +897,7 @@ export function SettingsView({
       {ruleModalOpen && (
         <KeepRuleModal
           value={settings.defaultKeepRule}
+          detailsLabel={config.detailsLabel}
           onClose={() => setRuleModalOpen(false)}
           onApply={(nextRule) => {
             setRuleModalOpen(false);

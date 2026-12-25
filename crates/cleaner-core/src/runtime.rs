@@ -1,23 +1,27 @@
 use crate::{
     analyzer::{AudioMetadata, FileAnalyzer},
+    cache::HashCache,
     cleaner::{
         execute_cleanup, verify_cleanup_targets, CleanProgress, CleanupAction,
         VerifiedCleanupTargets,
     },
     config::{AndroidStorageMode, AppBrandConfig},
     installer,
-    scanner::{scan_folders, strip_verbatim_prefix, RootFolder, ScanOptions, ScanProgress, ScanReport, ScanSession},
+    scanner::{
+        scan_folders_cached, strip_verbatim_prefix, RootFolder, ScanOptions, ScanProgress,
+        ScanReport, ScanSession,
+    },
     updater,
 };
 use serde::Serialize;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
     },
 };
 
@@ -27,7 +31,11 @@ struct CoreRuntime {
 }
 
 static RUNTIME: OnceLock<CoreRuntime> = OnceLock::new();
-static SESSION: Mutex<Option<ScanSession>> = Mutex::new(None);
+/// Latest results. Only locked for the moment it takes to read or swap the `Arc`, never while
+/// files are processed, so previews and the UI thread stay responsive during long operations.
+static SESSION: Mutex<Option<Arc<ActiveSession>>> = Mutex::new(None);
+/// Set while a scan or cleanup is running.
+static BUSY: AtomicBool = AtomicBool::new(false);
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicUsize = AtomicUsize::new(0);
 static TOTAL: AtomicUsize = AtomicUsize::new(0);
@@ -38,6 +46,69 @@ fn rt() -> &'static CoreRuntime {
     RUNTIME
         .get()
         .expect("duplicate-cleaner-core runtime not initialized")
+}
+
+struct ActiveSession {
+    scan: ScanSession,
+    paths: HashMap<usize, PathBuf>,
+}
+
+impl ActiveSession {
+    fn new(scan: ScanSession) -> Arc<Self> {
+        let paths = scan
+            .report
+            .groups
+            .iter()
+            .flatten()
+            .map(|item| (item.id, item.path.clone()))
+            .collect();
+        Arc::new(Self { scan, paths })
+    }
+}
+
+fn lock_session() -> MutexGuard<'static, Option<Arc<ActiveSession>>> {
+    SESSION.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn current_session() -> Result<Arc<ActiveSession>, String> {
+    lock_session()
+        .clone()
+        .ok_or_else(|| "Scan folders first".to_string())
+}
+
+fn session_path(id: usize) -> Result<PathBuf, String> {
+    current_session()?
+        .paths
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| "Unknown file".to_string())
+}
+
+/// Replace the results with a copy that no longer lists `removed`.
+fn forget_in_session(removed: &HashSet<usize>) {
+    let mut guard = lock_session();
+    if let Some(active) = guard.as_ref() {
+        let mut scan = active.scan.clone();
+        scan.forget(removed);
+        *guard = Some(ActiveSession::new(scan));
+    }
+}
+
+/// Released on drop, so a failed or panicking operation can never leave the app stuck as busy.
+struct BusyGuard;
+
+impl BusyGuard {
+    fn acquire() -> Result<Self, String> {
+        BUSY.compare_exchange(false, true, SeqCst, SeqCst)
+            .map(|_| BusyGuard)
+            .map_err(|_| "Operation in progress".to_string())
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.store(false, SeqCst);
+    }
 }
 
 fn set_phase(label: &str) {
@@ -123,7 +194,7 @@ fn get_platform_info() -> PlatformInfo {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_subdirectories(path: String) -> Result<DirectoryListing, String> {
     let analyzer = rt().analyzer.clone();
     let target = PathBuf::from(&path);
@@ -169,6 +240,15 @@ fn list_subdirectories(path: String) -> Result<DirectoryListing, String> {
         entries,
         image_count: item_count,
     })
+}
+
+/// Dropped items may be files; only folders can be scanned.
+#[tauri::command(async)]
+fn filter_directories(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|path| Path::new(path).is_dir())
+        .collect()
 }
 
 fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
@@ -373,7 +453,7 @@ fn reveal_main_window(#[allow(unused_variables)] window: tauri::WebviewWindow) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn install_self() -> Result<String, String> {
     installer::install_self(rt().brand)
 }
@@ -403,7 +483,7 @@ async fn start_desktop_update(
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn verify_downloaded_update(
     file_path: String,
     sums_text: String,
@@ -434,7 +514,7 @@ fn cancel_operation() {
     CANCEL.store(true, SeqCst);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_external_url(#[allow(unused_variables)] url: String) -> Result<(), String> {
     let allowed_prefix = rt().brand.repo_url_prefix();
     if !url.starts_with(&allowed_prefix) {
@@ -450,7 +530,7 @@ fn open_external_url(#[allow(unused_variables)] url: String) -> Result<(), Strin
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn open_containing_folder(#[allow(unused_variables)] path: String) -> Result<(), String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -471,78 +551,56 @@ fn open_containing_folder(#[allow(unused_variables)] path: String) -> Result<(),
     }
 }
 
-#[tauri::command]
-async fn get_thumbnail(id: usize) -> Result<String, String> {
+/// Thumbnails and previews decode whole images, so only a few run at once.
+static DECODE_SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(3), Condvar::new());
+
+struct DecodeSlot;
+
+impl DecodeSlot {
+    fn acquire() -> Self {
+        let mut free = DECODE_SLOTS.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            free = DECODE_SLOTS.1.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= 1;
+        DecodeSlot
+    }
+}
+
+impl Drop for DecodeSlot {
+    fn drop(&mut self) {
+        *DECODE_SLOTS.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        DECODE_SLOTS.1.notify_one();
+    }
+}
+
+async fn with_file<T: Send + 'static>(
+    id: usize,
+    work: impl FnOnce(&dyn FileAnalyzer, &Path) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
     let analyzer = rt().analyzer.clone();
+    let path = session_path(id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let path = {
-            let guard = SESSION
-                .try_lock()
-                .map_err(|_| "Operation in progress".to_string())?;
-            guard
-                .as_ref()
-                .and_then(|s| {
-                    s.report
-                        .groups
-                        .iter()
-                        .flatten()
-                        .find(|p| p.id == id)
-                        .map(|p| p.path.clone())
-                })
-                .ok_or_else(|| "Unknown file".to_string())?
-        };
-        analyzer.thumbnail(&path, 160).map_err(|e| e.to_string())
+        let _slot = DecodeSlot::acquire();
+        work(analyzer.as_ref(), &path).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_thumbnail(id: usize) -> Result<String, String> {
+    with_file(id, |analyzer, path| analyzer.thumbnail(path, 160)).await
 }
 
 #[tauri::command]
 async fn get_preview(id: usize) -> Result<String, String> {
-    let analyzer = rt().analyzer.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let path = {
-            let guard = SESSION
-                .try_lock()
-                .map_err(|_| "Operation in progress".to_string())?;
-            guard
-                .as_ref()
-                .and_then(|s| {
-                    s.report
-                        .groups
-                        .iter()
-                        .flatten()
-                        .find(|p| p.id == id)
-                        .map(|p| p.path.clone())
-                })
-                .ok_or_else(|| "Unknown file".to_string())?
-        };
-        analyzer.preview(&path, 1024, 1024).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    with_file(id, |analyzer, path| analyzer.preview(path, 1024, 1024)).await
 }
 
 #[tauri::command]
 async fn get_audio_metadata(id: usize) -> Result<AudioMetadata, String> {
-    let path = {
-        let guard = SESSION.lock().map_err(|_| "Session busy".to_string())?;
-        let session = guard.as_ref().ok_or_else(|| "No active scan".to_string())?;
-        session
-            .report
-            .groups
-            .iter()
-            .flatten()
-            .find(|item| item.id == id)
-            .map(|item| item.path.clone())
-            .ok_or_else(|| "Unknown track".to_string())?
-    };
-    let analyzer = rt().analyzer.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        analyzer.audio_metadata(&path).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    with_file(id, |analyzer, path| analyzer.audio_metadata(path)).await
 }
 
 const MAX_STREAM_CHUNK: u64 = 2 * 1024 * 1024;
@@ -577,22 +635,27 @@ fn parse_byte_range(header: &str, total_len: u64) -> Option<(u64, u64)> {
             return None;
         }
         let start = total_len.saturating_sub(suffix);
-        return Some((start, total_len - 1));
+        return Some((start, (start + MAX_STREAM_CHUNK - 1).min(total_len - 1)));
     }
     let start: u64 = start_s.parse().ok()?;
     if start >= total_len {
         return None;
     }
-    let end = if end_s.is_empty() {
-        (start + MAX_STREAM_CHUNK - 1).min(total_len - 1)
+    let requested = if end_s.is_empty() {
+        total_len - 1
     } else {
-        let parsed: u64 = end_s.parse().ok()?;
-        parsed.min(total_len - 1)
+        end_s.parse::<u64>().ok()?
     };
-    if end < start {
+    if requested < start {
         return None;
     }
-    Some((start, end))
+    // Answering with less than was asked for is valid; the player then requests the rest.
+    Some((
+        start,
+        requested
+            .min(total_len - 1)
+            .min(start.saturating_add(MAX_STREAM_CHUNK - 1)),
+    ))
 }
 
 fn handle_dcmedia_request(
@@ -615,17 +678,8 @@ fn handle_dcmedia_request(
     let Ok(id) = id_str.parse::<usize>() else {
         return not_found();
     };
-    let file_path = {
-        let Ok(guard) = SESSION.lock() else {
-            return not_found();
-        };
-        let Some(session) = guard.as_ref() else {
-            return not_found();
-        };
-        let Some(item) = session.report.groups.iter().flatten().find(|it| it.id == id) else {
-            return not_found();
-        };
-        item.path.clone()
+    let Ok(file_path) = session_path(id) else {
+        return not_found();
     };
 
     let Ok(mut file) = fs::File::open(&file_path) else {
@@ -694,6 +748,7 @@ fn handle_dcmedia_request(
 
 #[tauri::command]
 async fn start_scan(
+    app: tauri::AppHandle,
     roots: Vec<RootFolder>,
     options: Option<ScanOptions>,
 ) -> Result<ScanReport, String> {
@@ -701,10 +756,7 @@ async fn start_scan(
     let analyzer = runtime.analyzer.clone();
     let brand = runtime.brand;
     tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = SESSION
-            .try_lock()
-            .map_err(|_| "Operation in progress".to_string())?;
-        *guard = None;
+        let _busy = BusyGuard::acquire()?;
         CANCEL.store(false, SeqCst);
         DONE.store(0, SeqCst);
         TOTAL.store(0, SeqCst);
@@ -720,10 +772,27 @@ async fn start_scan(
             analyzing_label: brand.analyzing_phase_label,
         };
         let opts = options.unwrap_or_default();
-        let session =
-            scan_folders(roots, &opts, analyzer.as_ref(), &progress).map_err(|e| e.to_string())?;
+        let cache = {
+            use tauri::Manager;
+            app.path().app_cache_dir().ok().map(|dir| {
+                HashCache::load(dir.join("scan-fingerprints.tsv"), brand.app_version)
+            })
+        };
+        let result = scan_folders_cached(
+            roots,
+            &opts,
+            analyzer.as_ref(),
+            &progress,
+            cache.as_ref(),
+        );
+        // Also saved after a cancelled scan, so the next one continues where it stopped.
+        if let Some(cache) = &cache {
+            let _ = cache.save();
+        }
+        // On failure the previous results stay valid, matching what the UI still shows.
+        let session = result.map_err(|e| e.to_string())?;
         let report = session.report.clone();
-        *guard = Some(session);
+        *lock_session() = Some(ActiveSession::new(session));
         Ok(report)
     })
     .await
@@ -734,10 +803,8 @@ async fn start_scan(
 async fn prepare_mobile_cleanup(ids: HashSet<usize>) -> Result<VerifiedCleanupTargets, String> {
     let analyzer = rt().analyzer.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = SESSION
-            .try_lock()
-            .map_err(|_| "Operation in progress".to_string())?;
-        let session = guard.as_ref().ok_or_else(|| "Scan folders first".to_string())?;
+        let _busy = BusyGuard::acquire()?;
+        let session = current_session()?;
 
         CANCEL.store(false, SeqCst);
         DONE.store(0, SeqCst);
@@ -750,7 +817,7 @@ async fn prepare_mobile_cleanup(ids: HashSet<usize>) -> Result<VerifiedCleanupTa
             total: &TOTAL,
             phase: &PHASE,
         };
-        verify_cleanup_targets(session, ids, analyzer.as_ref(), &progress)
+        verify_cleanup_targets(&session.scan, ids, analyzer.as_ref(), &progress)
             .map_err(|e| e.to_string())
     })
     .await
@@ -759,9 +826,15 @@ async fn prepare_mobile_cleanup(ids: HashSet<usize>) -> Result<VerifiedCleanupTa
 
 #[tauri::command]
 fn clear_scan_session() {
-    if let Ok(mut guard) = SESSION.try_lock() {
-        *guard = None;
+    if !BUSY.load(SeqCst) {
+        *lock_session() = None;
     }
+}
+
+/// Used after the Android media store removed files on its own.
+#[tauri::command(async)]
+fn forget_files(ids: HashSet<usize>) {
+    forget_in_session(&ids);
 }
 
 #[tauri::command]
@@ -772,10 +845,8 @@ async fn run_cleanup(
 ) -> Result<ScanReport, String> {
     let analyzer = rt().analyzer.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = SESSION
-            .try_lock()
-            .map_err(|_| "Operation in progress".to_string())?;
-        let session = guard.as_ref().ok_or_else(|| "Scan folders first".to_string())?;
+        let _busy = BusyGuard::acquire()?;
+        let session = current_session()?;
 
         CANCEL.store(false, SeqCst);
         DONE.store(0, SeqCst);
@@ -789,7 +860,7 @@ async fn run_cleanup(
             phase: &PHASE,
         };
         let report = execute_cleanup(
-            session,
+            &session.scan,
             ids,
             action,
             prune_empty,
@@ -797,7 +868,7 @@ async fn run_cleanup(
             &progress,
         )
         .map_err(|e| e.to_string())?;
-        *guard = None;
+        forget_in_session(&report.removed.iter().copied().collect());
         Ok(report)
     })
     .await
@@ -817,7 +888,11 @@ pub fn run_app(
     let builder = builder.plugin(tauri_plugin_dialog::init());
 
     builder
-        .register_uri_scheme_protocol("dcmedia", |_ctx, request| handle_dcmedia_request(request))
+        .register_asynchronous_uri_scheme_protocol("dcmedia", |_ctx, request, responder| {
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(handle_dcmedia_request(request));
+            });
+        })
         .setup(|_app| {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
@@ -855,6 +930,7 @@ pub fn run_app(
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
             list_subdirectories,
+            filter_directories,
             install_self,
             get_update_progress,
             start_desktop_update,
@@ -871,6 +947,7 @@ pub fn run_app(
             start_scan,
             prepare_mobile_cleanup,
             clear_scan_session,
+            forget_files,
             run_cleanup
         ])
         .run(context)
@@ -915,5 +992,35 @@ mod theme_tests {
         assert_eq!(super::parse_byte_range("bytes=-100", 500), Some((400, 499)));
         assert_eq!(super::parse_byte_range("bytes=500-", 500), None);
         assert_eq!(super::parse_byte_range("invalid", 500), None);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn byte_ranges_are_capped_and_validated() {
+        let big = 10 * MAX_STREAM_CHUNK;
+        assert_eq!(parse_byte_range("bytes=0-", big), Some((0, MAX_STREAM_CHUNK - 1)));
+        assert_eq!(
+            parse_byte_range(&format!("bytes=5-{}", big - 1), big),
+            Some((5, 5 + MAX_STREAM_CHUNK - 1))
+        );
+        assert_eq!(parse_byte_range("bytes=2-4", 100), Some((2, 4)));
+        assert_eq!(parse_byte_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(parse_byte_range("bytes=100-", 100), None);
+        assert_eq!(parse_byte_range("bytes=9-3", 100), None);
+    }
+
+    #[test]
+    fn busy_flag_is_released_even_after_a_panic() {
+        let result = std::panic::catch_unwind(|| {
+            let _busy = BusyGuard::acquire().unwrap();
+            assert!(BusyGuard::acquire().is_err());
+            panic!("simulated failure");
+        });
+        assert!(result.is_err());
+        assert!(BusyGuard::acquire().is_ok());
     }
 }

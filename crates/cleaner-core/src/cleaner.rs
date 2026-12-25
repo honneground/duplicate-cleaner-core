@@ -1,7 +1,7 @@
-use crate::analyzer::FileAnalyzer;
+use crate::analyzer::{FileAnalyzer, Matching};
 use crate::scanner::{
-    paths_are_separate, strip_verbatim_prefix, verify_file_item, verify_pair_identical, FileItem,
-    RootFolder, ScanReport, ScanSession,
+    paths_are_separate, strip_verbatim_prefix, verify_content_unchanged, verify_file_item,
+    verify_pair_identical, FileItem, RootFolder, ScanReport, ScanSession,
 };
 use anyhow::{anyhow, ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -135,13 +135,40 @@ enum ResolvedAction {
     Folder(PathBuf),
 }
 
+/// Verifies victims against their keeper, reading each keeper's contents only once per cleanup.
+#[derive(Default)]
+struct PairVerifier {
+    verified_keeper: Option<usize>,
+}
+
+impl PairVerifier {
+    fn check(
+        &mut self,
+        keep: &FileItem,
+        source: &FileItem,
+        matching: &Matching,
+        analyzer: &dyn FileAnalyzer,
+    ) -> Result<()> {
+        if self.verified_keeper == Some(keep.id) {
+            ensure!(keep.hash == source.hash, "File contents differ");
+            verify_content_unchanged(source, matching, analyzer)?;
+            return verify_file_item(keep);
+        }
+        verify_pair_identical(keep, source, matching, analyzer)?;
+        self.verified_keeper = Some(keep.id);
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn move_single_file(
+    verifier: &mut PairVerifier,
     source: &FileItem,
     keep: &FileItem,
     root: &RootFolder,
     action: &ResolvedAction,
     prune_empty: bool,
-    exact_file: bool,
+    matching: &Matching,
     analyzer: &dyn FileAnalyzer,
     cancel: &AtomicBool,
 ) -> Result<()> {
@@ -149,7 +176,7 @@ fn move_single_file(
         !root.protected && !source.protected && source.path.starts_with(&root.path),
         "Refusing to remove protected file"
     );
-    verify_pair_identical(keep, source, exact_file, analyzer)?;
+    verifier.check(keep, source, matching, analyzer)?;
     ensure!(!cancel.load(SeqCst), "Stopped by user");
 
     match action {
@@ -177,6 +204,8 @@ fn move_single_file(
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct VerifiedCleanupTargets {
+    /// Ids matching `paths` one to one.
+    pub ids: Vec<usize>,
     pub paths: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -228,6 +257,7 @@ pub fn verify_cleanup_targets(
     progress.done.store(0, SeqCst);
 
     let mut verified = VerifiedCleanupTargets::default();
+    let mut verifier = PairVerifier::default();
     for (source, keep) in plan {
         if progress.cancel.load(SeqCst) {
             verified.errors.push("Stopped by user".to_string());
@@ -239,10 +269,13 @@ pub fn verify_cleanup_targets(
                 !root.protected && !source.protected && source.path.starts_with(&root.path),
                 "Refusing to remove protected file"
             );
-            verify_pair_identical(keep, source, session.exact_file, analyzer)
+            verifier.check(keep, source, &session.matching, analyzer)
         })();
         match check {
-            Ok(()) => verified.paths.push(strip_verbatim_prefix(&source.path)),
+            Ok(()) => {
+                verified.ids.push(source.id);
+                verified.paths.push(strip_verbatim_prefix(&source.path));
+            }
             Err(err) => verified.errors.push(format!(
                 "{} — {err}",
                 strip_verbatim_prefix(&source.path)
@@ -288,6 +321,7 @@ pub fn execute_cleanup(
     progress.done.store(0, SeqCst);
 
     let mut result = ScanReport::default();
+    let mut verifier = PairVerifier::default();
     for (source, keep) in plan {
         if progress.cancel.load(SeqCst) {
             result.errors.push("Stopped by user".to_string());
@@ -295,16 +329,20 @@ pub fn execute_cleanup(
         }
         let root = &session.roots[source.rank];
         match move_single_file(
+            &mut verifier,
             source,
             keep,
             root,
             &resolved,
             prune_empty,
-            session.exact_file,
+            &session.matching,
             analyzer,
             progress.cancel,
         ) {
-            Ok(()) => result.count += 1,
+            Ok(()) => {
+                result.count += 1;
+                result.removed.push(source.id);
+            }
             Err(err) => result
                 .errors
                 .push(format!("{} — {err}", strip_verbatim_prefix(&source.path))),
@@ -490,10 +528,51 @@ mod tests {
             &clean_progress,
         )?;
         assert_eq!(report.count, 1);
+        assert_eq!(report.removed, vec![dup.id]);
         assert_eq!(report.errors.len(), 1);
         assert!(ref_dir.join("ref.dat").exists());
         assert!(!dup.path.exists());
         assert!(edited.path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn hard_links_are_listed_on_request_and_every_extra_name_can_go() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("links");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("a"), b"one file, three names")?;
+        fs::hard_link(root.join("a"), root.join("b"))?;
+        fs::hard_link(root.join("a"), root.join("c"))?;
+
+        let state = (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0));
+        let phase = std::sync::Mutex::new(String::new());
+        let next_id = AtomicUsize::new(1);
+        let options = ScanOptions {
+            include_hardlinks: true,
+            ..ScanOptions::default()
+        };
+        let session = scan_folders(
+            vec![RootFolder { path: root.clone(), protected: false }],
+            &options,
+            &DefaultExactFileAnalyzer,
+            &make_scan_progress(&state.0, &state.1, &state.2, &phase, &next_id),
+        )?;
+        let group = &session.report.groups[0];
+        assert_eq!(group.len(), 3);
+
+        let progress = CleanProgress { cancel: &state.0, done: &state.1, total: &state.2, phase: &phase };
+        let selected = group[1..].iter().map(|item| item.id).collect();
+        let report = execute_cleanup(
+            &session,
+            selected,
+            CleanupAction::Permanent,
+            false,
+            &DefaultExactFileAnalyzer,
+            &progress,
+        )?;
+        assert_eq!((report.removed.len(), report.errors.len()), (2, 0));
+        assert_eq!(fs::read(&group[0].path)?, b"one file, three names");
         Ok(())
     }
 }

@@ -1,5 +1,13 @@
 import type { Photo } from "./rules.ts";
 import type { ScanMode } from "./settings.ts";
+import { hasMultipleFrames, isDeepColorPng, sniffImageType } from "./webImage.ts";
+import {
+  imageFormatName,
+  readColorProfile,
+  readPhotoDetails,
+  readPhotoInfo,
+  type InfoItem,
+} from "./webImageInfo.ts";
 import { getFileExtension, type PlatformInfo, type ProgressSnapshot, type RootFolder, type ScanReport } from "./types.ts";
 
 interface WebFileSystemHandle {
@@ -73,11 +81,13 @@ type WebFileEntry = {
 };
 
 export type WebStandardFingerprintFn = (
-  file: File
-) => Promise<{ hashHex: string; width?: number; height?: number }>;
+  file: File,
+  compare: ReadonlySet<string>
+) => Promise<{ hashHex: string; width?: number; height?: number; frames?: number }>;
 
 type WebSession = {
   exactFile: boolean;
+  compare: ReadonlySet<string>;
   standardFingerprint?: WebStandardFingerprintFn;
   entriesById: Map<number, WebFileEntry>;
   groups: WebFileEntry[][];
@@ -167,16 +177,27 @@ function makeUniqueKey(base: string, existing: Iterable<string>): string {
   return `${base} (${Date.now()})`;
 }
 
+/** True when both handles are the same folder or one contains the other. */
+async function foldersOverlap(
+  a: WebFileSystemDirectoryHandle,
+  b: WebFileSystemDirectoryHandle
+): Promise<boolean> {
+  if (await a.isSameEntry(b)) return true;
+  if (typeof a.resolve === "function" && (await a.resolve(b)) !== null) return true;
+  return typeof b.resolve === "function" && (await b.resolve(a)) !== null;
+}
+
+/**
+ * Registers a folder, or returns null when it was already added. Overlapping folders are refused:
+ * the same file would be listed twice, and removing its "copy" would delete the only original.
+ */
 async function registerDirectoryHandle(
   handle: WebFileSystemDirectoryHandle
 ): Promise<string | null> {
-  for (const existing of rootHandles.values()) {
-    try {
-      if (await existing.isSameEntry(handle)) {
-        return null;
-      }
-    } catch {
-      // Ignore comparison errors on stale handles.
+  for (const [name, existing] of rootHandles) {
+    if (await existing.isSameEntry(handle).catch(() => false)) return null;
+    if (await foldersOverlap(existing, handle).catch(() => false)) {
+      throw new Error(`"${handle.name}" overlaps "${name}", which is already added`);
     }
   }
   const key = makeUniqueKey(handle.name || "Folder", [
@@ -416,35 +437,42 @@ export async function pickWebDestinationFolder(
   }
 }
 
-export async function addDroppedWebHandles(items: DataTransferItemList): Promise<string[]> {
-  const caps = getWebCapabilities();
-  if (!caps.supportsFileSystemAccess) return [];
+export async function addDroppedWebHandles(
+  items: DataTransferItemList
+): Promise<{ added: string[]; rejected: string[] }> {
   const added: string[] = [];
+  const rejected: string[] = [];
+  const caps = getWebCapabilities();
+  if (!caps.supportsFileSystemAccess) return { added, rejected };
+  // The item list is emptied once the drop event ends, so request every handle up front.
+  const pending: Promise<WebFileSystemHandle | null>[] = [];
   for (let i = 0; i < items.length; i++) {
     const item = items[i] as DataTransferItem & {
       getAsFileSystemHandle?: () => Promise<WebFileSystemHandle | null>;
     };
-    if (typeof item.getAsFileSystemHandle !== "function") continue;
-    try {
-      const handle = await item.getAsFileSystemHandle();
-      if (handle && handle.kind === "directory") {
-        const key = await registerDirectoryHandle(handle as WebFileSystemDirectoryHandle);
-        if (key) added.push(key);
-      }
-    } catch {
-      // Skip unreadable dropped items.
+    if (item.kind === "file" && typeof item.getAsFileSystemHandle === "function") {
+      pending.push(item.getAsFileSystemHandle().catch(() => null));
     }
   }
-  return added;
+  for (const handle of await Promise.all(pending)) {
+    if (!handle) continue;
+    if (handle.kind !== "directory") {
+      rejected.push(`"${handle.name}" is a file — drop folders only`);
+      continue;
+    }
+    try {
+      const key = await registerDirectoryHandle(handle as WebFileSystemDirectoryHandle);
+      if (key) added.push(key);
+    } catch (err) {
+      rejected.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  return { added, rejected };
 }
 
 export function removeWebRoot(key: string): void {
   rootHandles.delete(key);
   readOnlyFiles.delete(key);
-}
-
-export function clearWebSession(): void {
-  currentSession = null;
 }
 
 function acceptsFile(
@@ -463,6 +491,17 @@ function acceptsFile(
 
 function isHiddenName(name: string): boolean {
   return name.startsWith(".");
+}
+
+/** Already-deleted files must never be offered as the copy to keep. */
+function isSystemTrashName(name: string): boolean {
+  return /^(\$recycle\.bin|recycler|system volume information|\.trash|\.trashes|\.trash-.*|\.trashed-.*)$/i.test(
+    name
+  );
+}
+
+function shouldSkipName(name: string, includeHidden: boolean): boolean {
+  return isSystemTrashName(name) || (!includeHidden && isHiddenName(name));
 }
 
 function bytesToHex(buf: ArrayBuffer | Uint8Array): string {
@@ -496,9 +535,16 @@ async function computeQuickSampleHash(file: File): Promise<string> {
   return await sha256Hex(combined);
 }
 
-async function decodeBitmap(file: File): Promise<ImageBitmap> {
+/**
+ * `storedColors` returns the pixel values as saved, like the native app compares them, instead of
+ * converting them for the screen with the embedded colour profile.
+ */
+async function decodeBitmap(file: File, storedColors = false): Promise<ImageBitmap> {
   try {
-    return await createImageBitmap(file, { imageOrientation: "from-image" });
+    return await createImageBitmap(file, {
+      imageOrientation: "from-image",
+      colorSpaceConversion: storedColors ? "none" : "default",
+    });
   } catch {
     return await createImageBitmap(file);
   }
@@ -561,12 +607,151 @@ function blobToDataUrl(blob: Blob): Promise<string> {
   });
 }
 
+const MAX_WEB_DECODED_BYTES = 256 * 1024 * 1024;
+
+type DrawableFrame = ImageBitmap | CanvasImageSource;
+
+/** SHA-256 of dimensions plus RGBA pixels, ignoring colour hidden under full transparency. */
+async function hashFramePixels(source: DrawableFrame, w: number, h: number): Promise<string> {
+  if (w === 0 || h === 0) throw new Error("Image has zero dimension");
+  if (w * h * 4 > MAX_WEB_DECODED_BYTES) {
+    throw new Error("Decoded image exceeds browser memory limit");
+  }
+  let ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D | null;
+  if (typeof OffscreenCanvas !== "undefined") {
+    ctx = new OffscreenCanvas(w, h).getContext("2d", { willReadFrequently: true });
+  } else {
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    ctx = canvas.getContext("2d", { willReadFrequently: true });
+  }
+  if (!ctx) throw new Error("Canvas unavailable");
+  ctx.drawImage(source, 0, 0);
+  const rgba = ctx.getImageData(0, 0, w, h).data;
+
+  const payload = new Uint8Array(8 + rgba.byteLength);
+  const view = new DataView(payload.buffer);
+  view.setUint32(0, w, true);
+  view.setUint32(4, h, true);
+  payload.set(rgba, 8);
+  for (let i = 8; i < payload.length; i += 4) {
+    if (payload[i + 3] === 0) payload.fill(0, i, i + 3);
+  }
+  return sha256Hex(payload);
+}
+
+type WebImageDecoder = {
+  tracks: { ready: Promise<void>; selectedTrack: { frameCount: number } | null };
+  completed: Promise<void>;
+  decode(options: { frameIndex: number }): Promise<{
+    image: CanvasImageSource & {
+      displayWidth: number;
+      displayHeight: number;
+      /** Microseconds. */
+      duration: number | null;
+      close(): void;
+    };
+  }>;
+  close(): void;
+};
+type WebImageDecoderCtor = {
+  new (init: {
+    data: ArrayBuffer;
+    type: string;
+    colorSpaceConversion: "none";
+  }): WebImageDecoder;
+  isTypeSupported(type: string): Promise<boolean>;
+};
+
+async function fingerprintAllFrames(
+  data: ArrayBuffer,
+  compare: ReadonlySet<string>
+): Promise<{ hashHex: string; width: number; height: number; frames: number }> {
+  const Decoder = (globalThis as unknown as { ImageDecoder?: WebImageDecoderCtor }).ImageDecoder;
+  const type = sniffImageType(new Uint8Array(data));
+  if (!Decoder || !type || !(await Decoder.isTypeSupported(type))) {
+    throw new Error(
+      "This browser cannot compare every frame or page of this image — use Fast mode or the native app"
+    );
+  }
+  const decoder = new Decoder({ data, type, colorSpaceConversion: "none" });
+  try {
+    await decoder.tracks.ready;
+    await decoder.completed;
+    const frames = decoder.tracks.selectedTrack?.frameCount ?? 0;
+    if (frames < 1) throw new Error("Image contains no frames");
+    let width = 0;
+    let height = 0;
+    let digests = "";
+    let delays = "";
+    for (let frameIndex = 0; frameIndex < frames; frameIndex++) {
+      const { image } = await decoder.decode({ frameIndex });
+      try {
+        if (frameIndex === 0) {
+          width = image.displayWidth;
+          height = image.displayHeight;
+        }
+        digests += await hashFramePixels(image, image.displayWidth, image.displayHeight);
+        delays += `${image.duration ?? 0},`;
+      } finally {
+        image.close();
+      }
+    }
+    // A single frame must keep matching the same picture stored as a still image.
+    const timing = compare.has("animation_timing") ? `:${delays}` : "";
+    const hashHex =
+      frames === 1
+        ? digests
+        : await sha256Hex(new TextEncoder().encode(`frames:${digests}${timing}`));
+    return { hashHex, width, height, frames };
+  } finally {
+    decoder.close();
+  }
+}
+
+/** Hash of the listed items regardless of order, or of the whole file when they are unknown. */
+async function hashInfo(items: InfoItem[] | null, bytes: Uint8Array): Promise<string> {
+  if (!items) return `file:${await sha256Hex(bytes)}`;
+  const lines = await Promise.all(items.map(async ([k, data]) => `${k}:${await sha256Hex(data)}`));
+  return [...new Set(lines)].sort().join(";");
+}
+
+async function readImageDetails(file: File): Promise<string[]> {
+  return readPhotoDetails(new Uint8Array(await file.arrayBuffer()));
+}
+
+async function computeImageFingerprint(
+  file: File,
+  compare: ReadonlySet<string>
+): Promise<{ hashHex: string; width: number; height: number; frames: number }> {
+  const data = await file.arrayBuffer();
+  const bytes = new Uint8Array(data);
+  let extras = "";
+  if (compare.has("color_profile")) {
+    extras += `|color_profile=${await hashInfo(await readColorProfile(bytes), bytes)}`;
+  }
+  if (compare.has("photo_info")) {
+    extras += `|photo_info=${await hashInfo(readPhotoInfo(bytes), bytes)}`;
+  }
+  if (compare.has("file_format")) extras += `|file_format=${imageFormatName(bytes)}`;
+  const pixels = await computePixelFingerprint(file, data, compare);
+  if (!extras) return pixels;
+  const hashHex = await sha256Hex(new TextEncoder().encode(pixels.hashHex + extras));
+  return { ...pixels, hashHex };
+}
+
 async function computePixelFingerprint(
-  file: File
-): Promise<{ hashHex: string; width: number; height: number }> {
+  file: File,
+  data: ArrayBuffer,
+  compare: ReadonlySet<string>
+): Promise<{ hashHex: string; width: number; height: number; frames: number }> {
+  const bytes = new Uint8Array(data);
+  if (hasMultipleFrames(bytes)) return fingerprintAllFrames(data, compare);
+
   let bitmap: ImageBitmap;
   try {
-    bitmap = await decodeBitmap(file);
+    bitmap = await decodeBitmap(file, true);
   } catch (err) {
     const ext = getFileExtension(file.name);
     if (ext === "heic" || ext === "heif" || ext === "hif") {
@@ -577,51 +762,11 @@ async function computePixelFingerprint(
     throw err;
   }
   try {
-    const w = bitmap.width;
-    const h = bitmap.height;
-    if (w === 0 || h === 0) throw new Error("Image has zero dimension");
-    const pixelBytes = w * h * 4;
-    if (pixelBytes > 256 * 1024 * 1024) {
-      throw new Error("Decoded image exceeds browser memory limit");
-    }
-
-    let rgba: Uint8ClampedArray;
-    if (typeof OffscreenCanvas !== "undefined") {
-      const canvas = new OffscreenCanvas(w, h);
-      const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("Canvas unavailable");
-      ctx.drawImage(bitmap, 0, 0);
-      rgba = ctx.getImageData(0, 0, w, h).data;
-    } else {
-      const canvas = document.createElement("canvas");
-      canvas.width = w;
-      canvas.height = h;
-      const ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("Canvas unavailable");
-      ctx.drawImage(bitmap, 0, 0);
-      rgba = ctx.getImageData(0, 0, w, h).data;
-    }
-
-    const payload = new Uint8Array(8 + rgba.byteLength);
-    const view = new DataView(payload.buffer);
-    view.setUint32(0, w, true);
-    view.setUint32(4, h, true);
-    for (let i = 0; i < rgba.length; i += 4) {
-      const dst = 8 + i;
-      if (rgba[i + 3] === 0) {
-        payload[dst] = 0;
-        payload[dst + 1] = 0;
-        payload[dst + 2] = 0;
-        payload[dst + 3] = 0;
-      } else {
-        payload[dst] = rgba[i];
-        payload[dst + 1] = rgba[i + 1];
-        payload[dst + 2] = rgba[i + 2];
-        payload[dst + 3] = rgba[i + 3];
-      }
-    }
-    const hashHex = await sha256Hex(payload);
-    return { hashHex, width: w, height: h };
+    const { width, height } = bitmap;
+    const hashHex = isDeepColorPng(bytes)
+      ? await sha256Hex(new TextEncoder().encode(`png16:${await sha256Hex(data)}`))
+      : await hashFramePixels(bitmap, width, height);
+    return { hashHex, width, height, frames: 1 };
   } finally {
     bitmap.close();
   }
@@ -657,6 +802,39 @@ function bucketValid<T extends { protected: boolean }>(bucket: T[], compareMode:
   );
 }
 
+function entriesFormGroup(group: WebFileEntry[], compareMode: boolean): boolean {
+  return bucketValid(
+    group.map((e) => e.photo),
+    compareMode
+  );
+}
+
+async function isSameFile(a: WebFileEntry, b: WebFileEntry): Promise<boolean> {
+  if (!a.fileHandle || !b.fileHandle) return false;
+  return a.fileHandle.isSameEntry(b.fileHandle).catch(() => false);
+}
+
+/** Second line of defence behind the overlapping-folder check; protected entries win. */
+async function dropSamePhysicalFile(list: WebFileEntry[]): Promise<WebFileEntry[]> {
+  if (list.length < 2 || new Set(list.map((e) => e.rootKey)).size < 2) return list;
+  const kept: WebFileEntry[] = [];
+  const protectedFirst = [...list].sort(
+    (a, b) => Number(b.photo.protected) - Number(a.photo.protected)
+  );
+  for (const entry of protectedFirst) {
+    let seen = false;
+    for (const other of kept) {
+      // Two paths can only be the same file when the names match.
+      if (other.fileName === entry.fileName && (await isSameFile(other, entry))) {
+        seen = true;
+        break;
+      }
+    }
+    if (!seen) kept.push(entry);
+  }
+  return kept;
+}
+
 export async function scanWebFolders(
   roots: RootFolder[],
   options: {
@@ -666,11 +844,13 @@ export async function scanWebFolders(
     mode: ScanMode;
     include_hidden: boolean;
     min_size?: number;
+    compare?: string[];
     exact_file_only?: boolean;
     supports_visual_thumbnails?: boolean;
     finding_label?: string;
     analyzing_label?: string;
     standard_fingerprint?: WebStandardFingerprintFn;
+    read_details?: (file: File) => Promise<string[] | undefined>;
   },
   onProgress: (p: ProgressSnapshot) => void,
   isCancelled: () => boolean
@@ -680,6 +860,7 @@ export async function scanWebFolders(
 
   const compareMode = roots.some((r) => r.protected);
   const exactFile = Boolean(options.exact_file_only || options.mode === "fast");
+  const compare: ReadonlySet<string> = new Set(options.compare ?? []);
   const allowAll = Boolean(options.exact_file_only && options.extensions.length === 0);
   const minSize = options.min_size ?? 0;
   const allowed = new Set(options.extensions.map((e) => e.toLowerCase()));
@@ -702,7 +883,7 @@ export async function scanWebFolders(
       ) => {
         for await (const entry of dir.values()) {
           if (isCancelled()) throw new Error("Scan cancelled");
-          if (!options.include_hidden && isHiddenName(entry.name)) continue;
+          if (shouldSkipName(entry.name, options.include_hidden)) continue;
           const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
           if (entry.kind === "directory") {
             if (options.include_subfolders) {
@@ -745,7 +926,7 @@ export async function scanWebFolders(
           (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
           `${root.path}/${file.name}`;
         const segments = rel.split("/").filter(Boolean);
-        if (!options.include_hidden && segments.slice(1).some(isHiddenName)) continue;
+        if (segments.slice(1).some((part) => shouldSkipName(part, options.include_hidden))) continue;
         if (!options.include_subfolders && segments.length > 2) continue;
         if (!acceptsFile(file.name, allowed, excluded, allowAll)) continue;
         if (exactFile && file.size === 0) continue;
@@ -818,14 +999,19 @@ export async function scanWebFolders(
       let hashHex: string;
       let width = 0;
       let height = 0;
+      let frames = 1;
       if (exactFile) {
         const bytes = await item.file.arrayBuffer();
         hashHex = await sha256Hex(bytes);
       } else {
-        const fp = await (options.standard_fingerprint ?? computePixelFingerprint)(item.file);
+        const fp = await (options.standard_fingerprint ?? computeImageFingerprint)(
+          item.file,
+          compare
+        );
         hashHex = fp.hashHex;
         width = fp.width ?? 0;
         height = fp.height ?? 0;
+        frames = fp.frames ?? 1;
       }
       const id = nextId++;
       const entry: WebFileEntry = {
@@ -841,7 +1027,7 @@ export async function scanWebFolders(
           created: item.file.lastModified,
           width,
           height,
-          frames: 1,
+          frames,
         },
         rank: item.rank,
         rootKey: item.rootKey,
@@ -865,12 +1051,8 @@ export async function scanWebFolders(
 
   const candidateGroups: WebFileEntry[][] = [];
   for (const list of buckets.values()) {
-    if (
-      list.length >= 2 &&
-      (!compareMode || (list.some((x) => x.photo.protected) && list.some((x) => !x.photo.protected)))
-    ) {
-      candidateGroups.push(list);
-    }
+    const distinct = await dropSamePhysicalFile(list);
+    if (entriesFormGroup(distinct, compareMode)) candidateGroups.push(distinct);
   }
 
   const verifiedGroups: WebFileEntry[][] = [];
@@ -885,6 +1067,12 @@ export async function scanWebFolders(
         entry.photo.width = dims.width;
         entry.photo.height = dims.height;
       }
+    } else if (!exactFile) {
+      const readDetails =
+        options.read_details ?? (options.standard_fingerprint ? undefined : readImageDetails);
+      for (const entry of group) {
+        entry.photo.details = await readDetails?.(entry.file).catch(() => undefined);
+      }
     }
     verifiedGroups.push(group);
     onProgress({ phase: "Verifying matches", done: i + 1, total: candidateGroups.length });
@@ -898,6 +1086,7 @@ export async function scanWebFolders(
 
   currentSession = {
     exactFile,
+    compare,
     standardFingerprint: options.standard_fingerprint,
     entriesById,
     groups: verifiedGroups,
@@ -966,11 +1155,13 @@ async function findAvailableName(
 async function verifyEntryMatches(
   keep: WebFileEntry,
   victim: WebFileEntry,
-  exactFile: boolean,
-  standardFingerprint?: WebStandardFingerprintFn
+  { exactFile, compare, standardFingerprint }: WebSession
 ): Promise<void> {
   if (!victim.fileHandle || !victim.parentHandle) {
     throw new Error("Read-only mode cannot modify files");
+  }
+  if (await isSameFile(keep, victim)) {
+    throw new Error("Both entries are the same file");
   }
   const keepFresh = keep.fileHandle ? await keep.fileHandle.getFile() : keep.file;
   const victimFresh = await victim.fileHandle.getFile();
@@ -987,10 +1178,10 @@ async function verifyEntryMatches(
     if (ha !== keep.hashHex || hb !== victim.hashHex) throw new Error("File hash changed since scan");
     return;
   }
-  const fingerprintFn = standardFingerprint ?? computePixelFingerprint;
+  const fingerprintFn = standardFingerprint ?? computeImageFingerprint;
   const [fk, fv] = await Promise.all([
-    fingerprintFn(keepFresh),
-    fingerprintFn(victimFresh),
+    fingerprintFn(keepFresh, compare),
+    fingerprintFn(victimFresh, compare),
   ]);
   if (fk.hashHex !== keep.hashHex || fv.hashHex !== victim.hashHex) {
     throw new Error("Document or image content changed since scan");
@@ -1027,7 +1218,8 @@ export async function runWebCleanup(
   onProgress: (p: ProgressSnapshot) => void,
   isCancelled: () => boolean
 ): Promise<ScanReport> {
-  if (!currentSession) throw new Error("Scan folders first");
+  const session = currentSession;
+  if (!session) throw new Error("Scan folders first");
   const selected = new Set(ids);
 
   let destHandle: WebFileSystemDirectoryHandle | null = null;
@@ -1043,7 +1235,7 @@ export async function runWebCleanup(
     if (!(await ensureReadWritePermission(destHandle))) {
       throw new Error("Write permission denied for destination folder");
     }
-    for (const rootHandle of currentSession.rootHandles.values()) {
+    for (const rootHandle of session.rootHandles.values()) {
       try {
         const same = await rootHandle.isSameEntry(destHandle);
         const inside =
@@ -1060,7 +1252,7 @@ export async function runWebCleanup(
   }
 
   const plan: { victim: WebFileEntry; keep: WebFileEntry }[] = [];
-  for (const group of currentSession.groups) {
+  for (const group of session.groups) {
     const victims = group.filter((e) => selected.has(e.id));
     if (victims.length === 0) continue;
     if (victims.some((v) => v.photo.protected)) {
@@ -1075,7 +1267,7 @@ export async function runWebCleanup(
   }
 
   const errors: string[] = [];
-  let count = 0;
+  const removed: number[] = [];
   onProgress({ phase: "Removing duplicates", done: 0, total: plan.length });
 
   for (let i = 0; i < plan.length; i++) {
@@ -1085,12 +1277,7 @@ export async function runWebCleanup(
     }
     const { victim, keep } = plan[i];
     try {
-      await verifyEntryMatches(
-        keep,
-        victim,
-        currentSession.exactFile,
-        currentSession.standardFingerprint
-      );
+      await verifyEntryMatches(keep, victim, session);
       if (action.kind === "folder" && destHandle) {
         const freshFile = await victim.fileHandle!.getFile();
         const bytes = await freshFile.arrayBuffer();
@@ -1118,13 +1305,17 @@ export async function runWebCleanup(
       if (pruneEmpty && victim.dirChain.length > 1) {
         await pruneEmptyChain(victim.dirChain);
       }
-      count++;
+      removed.push(victim.id);
     } catch (err) {
       errors.push(`${victim.photo.path} — ${err instanceof Error ? err.message : String(err)}`);
     }
     onProgress({ phase: "Removing duplicates", done: i + 1, total: plan.length });
   }
 
-  currentSession = null;
-  return { count, errors, groups: [] };
+  const gone = new Set(removed);
+  const compareMode = session.groups.some((g) => g.some((e) => e.photo.protected));
+  session.groups = session.groups
+    .map((g) => g.filter((e) => !gone.has(e.id)))
+    .filter((g) => entriesFormGroup(g, compareMode));
+  return { count: removed.length, removed, errors, groups: [] };
 }

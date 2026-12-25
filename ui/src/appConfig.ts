@@ -5,11 +5,27 @@ export type FormatGroup = {
   label: string;
   extensions: string[];
   description: string;
+  /** Most browsers cannot decode this format, so web Standard mode skips it. */
+  webStandardLimited?: boolean;
 };
 
 export type MinSizeOption = {
   label: string;
   value: number;
+};
+
+/**
+ * A difference Standard mode ignores while its switch in Settings is off. The scan passes the
+ * enabled ids to the app's analyzer, which then keeps files with that difference apart.
+ */
+export type MatchOption = {
+  id: string;
+  title: string;
+  description: string;
+  /** Also available in the browser version. */
+  web: boolean;
+  /** On until the user turns it off. State the default in `description`. */
+  defaultOn?: boolean;
 };
 
 export type AndroidStorageMode = "media_images" | "media_audio" | "saf";
@@ -36,7 +52,18 @@ export type CleanerAppConfig = {
   standardDescription?: string;
   standardDescriptionWeb?: string;
   standardAnalyzingLabel?: string;
-  webStandardFingerprint?: (file: File) => Promise<{ hashHex: string; width?: number; height?: number }>;
+  matchOptions?: MatchOption[];
+  /**
+   * What the app calls the descriptive fields of a file ("Tags"). Set it when the analyzer reports
+   * `details`; it enables the "Most Complete Info" keep rule and makes it the default.
+   */
+  detailsLabel?: string;
+  /** Reads those fields in the browser. Images are handled by the shared web engine. */
+  webDetails?: (file: File) => Promise<string[] | undefined>;
+  webStandardFingerprint?: (
+    file: File,
+    compare: ReadonlySet<string>
+  ) => Promise<{ hashHex: string; width?: number; height?: number; frames?: number }>;
   webPickerStartIn?: "pictures" | "documents" | "downloads" | "music";
   androidMediaMoveHint?: string;
   androidMediaRootError?: string;

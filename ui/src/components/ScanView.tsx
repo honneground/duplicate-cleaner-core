@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentType } from "react";
+import { useEffect, useRef, useState, type ComponentType } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   ChevronDownIcon,
@@ -71,6 +71,10 @@ export function ScanView({
   const hasTarget = roots.some((r) => !r.protected);
   const canScan = !busy && hasTarget && (!compare || hasProtected);
 
+  // Kept in a ref so progress updates do not re-register the native drop listener every time.
+  const dropState = useRef({ busy, onAddPaths });
+  dropState.current = { busy, onAddPaths };
+
   useEffect(() => {
     if (isMobile || typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     let unlisten: (() => void) | undefined;
@@ -81,13 +85,13 @@ export function ScanView({
         if (!active) return;
         const payload = event.payload;
         if (payload.type === "over" || payload.type === "enter") {
-          setDragging(true);
+          setDragging(!dropState.current.busy);
         } else if (payload.type === "leave") {
           setDragging(false);
         } else if (payload.type === "drop") {
           setDragging(false);
-          if (payload.paths.length > 0) {
-            onAddPaths(payload.paths);
+          if (payload.paths.length > 0 && !dropState.current.busy) {
+            dropState.current.onAddPaths(payload.paths);
           }
         }
       })
@@ -101,7 +105,7 @@ export function ScanView({
       active = false;
       unlisten?.();
     };
-  }, [isMobile, onAddPaths]);
+  }, [isMobile]);
 
   return (
     <div className="view">
@@ -175,7 +179,7 @@ export function ScanView({
           isWeb && supportsWebDrop
             ? (e) => {
                 e.preventDefault();
-                setDragging(true);
+                setDragging(!busy);
               }
             : undefined
         }
@@ -191,7 +195,7 @@ export function ScanView({
             ? (e) => {
                 e.preventDefault();
                 setDragging(false);
-                if (e.dataTransfer?.items) {
+                if (e.dataTransfer?.items && !busy) {
                   onAddDroppedItems(e.dataTransfer.items, false);
                 }
               }
@@ -354,7 +358,11 @@ export function ScanView({
           </div>
         )}
 
-        {dragging && <div className="drop-scrim-pill">Release to add</div>}
+        {dragging && (
+          <div className="drop-scrim-pill">
+            {compare ? "Release to add as target" : "Release to add"}
+          </div>
+        )}
       </section>
 
       {roots.length > 0 && (

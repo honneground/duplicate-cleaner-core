@@ -5,6 +5,7 @@ import type { CleanerAppConfig } from "./appConfig.ts";
 import { ActivityView } from "./components/ActivityView.tsx";
 import { FolderBrowserModal } from "./components/FolderBrowserModal.tsx";
 import { FolderOpenIcon } from "./components/Icons.tsx";
+import { LongList } from "./components/LongList.tsx";
 import { Modal } from "./components/Modal.tsx";
 import { NavRail, type NavDestination } from "./components/NavRail.tsx";
 import { ResultsView } from "./components/ResultsView.tsx";
@@ -12,8 +13,16 @@ import { ScanView } from "./components/ScanView.tsx";
 import { SegmentedControl } from "./components/SegmentedControl.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
 import { Switch } from "./components/Switch.tsx";
-import { byName, pick, type KeepRuleConfig, type Photo } from "./rules.ts";
+import { byName, dropRemoved, pick, type KeepRuleConfig, type Photo } from "./rules.ts";
 import {
+  activityToText,
+  addActivity,
+  loadActivity,
+  saveActivity,
+  type ActivityEntry,
+} from "./activityLog.ts";
+import {
+  availableMatchOptions,
   loadSettings,
   resolveExtensionFilters,
   saveSettings,
@@ -23,7 +32,6 @@ import {
 import {
   androidSupportsTrash,
   cancelAndroidSafOperation,
-  clearAndroidSafSession,
   copyAndroidText,
   getAndroidSafProgress,
   hasAndroidMediaCleanup,
@@ -49,7 +57,6 @@ import { releasesUrlFor } from "./updates.ts";
 import {
   addDroppedWebHandles,
   clearSavedWebDestination,
-  clearWebSession,
   configureWebEngine,
   getWebAudioObjectUrl,
   getWebCapabilities,
@@ -66,6 +73,7 @@ import {
   createDefaultPlatformInfo,
   formatBytes,
   formatPath,
+  pathsOverlap,
   type AudioMetadata,
   type PlatformInfo,
   type ProgressSnapshot,
@@ -134,9 +142,14 @@ export function App({ config }: { config: CleanerAppConfig }) {
   const [nav, setNav] = useState<NavDestination>("scan");
 
   const [roots, setRoots] = useState<RootFolder[]>([]);
+  const rootsRef = useRef(roots);
+  rootsRef.current = roots;
   const [compare, setCompare] = useState(false);
   const [groups, setGroups] = useState<Photo[][] | null>(null);
-  const [errors, setErrors] = useState<string[]>([]);
+  const [activity, setActivity] = useState<ActivityEntry[]>(() =>
+    loadActivity(config.storagePrefix)
+  );
+  const [unseenErrors, setUnseenErrors] = useState(0);
 
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState(0);
@@ -150,7 +163,15 @@ export function App({ config }: { config: CleanerAppConfig }) {
 
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<ProgressSnapshot>({ phase: "", done: 0, total: 0 });
-  const [notice, setNotice] = useState<string | null>(null);
+  const lastWebProgress = useRef(0);
+  // The web engine reports every single file; repainting that often would dominate the runtime.
+  const setWebProgress = useCallback((next: ProgressSnapshot) => {
+    const now = performance.now();
+    if (next.done !== 0 && next.done !== next.total && now - lastWebProgress.current < 100) return;
+    lastWebProgress.current = now;
+    setProgress(next);
+  }, []);
+  const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
 
   const [confirmState, setConfirmState] = useState<{
@@ -286,10 +307,33 @@ export function App({ config }: { config: CleanerAppConfig }) {
   }, [settings, platform.is_mobile, config]);
 
   const showNotice = useCallback((message: string) => {
-    setNotice(message);
+    setNotice({ text: message, isError: false });
     if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
     noticeTimer.current = window.setTimeout(() => setNotice(null), 4500);
   }, []);
+
+  const logActivity = useCallback(
+    (entry: { title: string; items?: string[]; errors?: string[] }) => {
+      setActivity((prev) => addActivity(prev, entry));
+      setUnseenErrors(entry.errors?.length ?? 0);
+    },
+    []
+  );
+
+  useEffect(() => {
+    saveActivity(config.storagePrefix, activity);
+  }, [activity, config.storagePrefix]);
+
+  /** Failures stay on screen until dismissed and are kept in Activity. */
+  const reportError = useCallback(
+    (title: string, err: unknown) => {
+      const text = err instanceof Error ? err.message : String(err);
+      if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
+      setNotice({ text, isError: true });
+      logActivity({ title, errors: [text] });
+    },
+    [logActivity]
+  );
 
   useEffect(() => () => {
     if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
@@ -374,21 +418,29 @@ export function App({ config }: { config: CleanerAppConfig }) {
 
   const addRootPaths = useCallback(
     (paths: string[], protect = false, labels?: Record<string, string>) => {
-      const normalizeKey = (p: string) => (platform.os === "windows" ? p.toLowerCase() : p);
-      setRoots((prev) => {
-        const seen = new Set(prev.map((r) => normalizeKey(r.path)));
-        const additions: RootFolder[] = [];
-        for (const path of paths) {
-          const key = normalizeKey(path);
-          if (path && !seen.has(key)) {
-            seen.add(key);
-            additions.push({ path, protected: protect, label: labels?.[path] });
-          }
+      const ignoreCase = platform.os === "windows" || platform.os === "macos";
+      // Web keys and Android tree URIs are not paths; their own engines check for overlaps.
+      const comparable = !isWeb && !useAndroidSafMode;
+      const next = [...rootsRef.current];
+      let conflict: string | null = null;
+      for (const path of paths) {
+        if (!path || next.some((r) => r.path === path)) continue;
+        const other = comparable
+          ? next.find((r) => pathsOverlap(r.path, path, ignoreCase))
+          : undefined;
+        if (other) {
+          conflict = `${formatPath(path)} overlaps ${formatPath(other.path)}, which is already added`;
+          continue;
         }
-        return additions.length > 0 ? [...prev, ...additions] : prev;
-      });
+        next.push({ path, protected: protect, label: labels?.[path] });
+      }
+      if (next.length !== rootsRef.current.length) {
+        rootsRef.current = next;
+        setRoots(next);
+      }
+      if (conflict) showNotice(conflict);
     },
-    [platform.os]
+    [platform.os, isWeb, useAndroidSafMode, showNotice]
   );
 
   async function pickFolder(
@@ -403,7 +455,7 @@ export function App({ config }: { config: CleanerAppConfig }) {
         const selected = await pickWebFolder(config.supportsVisualThumbnails, startIn);
         if (selected) onSelect(selected);
       } catch (err) {
-        showNotice(err instanceof Error ? err.message : String(err));
+        reportError("Could not add folder", err);
       }
       return;
     }
@@ -421,7 +473,7 @@ export function App({ config }: { config: CleanerAppConfig }) {
           onSelect(selected);
         }
       } catch (err) {
-        showNotice(String(err));
+        reportError("Could not open the folder picker", err);
       }
       return;
     }
@@ -442,7 +494,7 @@ export function App({ config }: { config: CleanerAppConfig }) {
         const folder = await pickWebDestinationFolder(startIn);
         if (folder) onPicked({ path: folder, safUri: null, safLabel: null });
       } catch (err) {
-        showNotice(err instanceof Error ? err.message : String(err));
+        reportError("Could not choose the cleanup folder", err);
       }
       return;
     }
@@ -552,6 +604,10 @@ export function App({ config }: { config: CleanerAppConfig }) {
         mode: config.scanModes === "exact_file_only" ? ("standard" as const) : settings.scanMode,
         include_hidden: settings.includeHidden,
         min_size: config.supportsMinSizeFilter ? settings.minFileSize : 0,
+        compare: availableMatchOptions(config, settings, isWeb)
+          .map((option) => option.id)
+          .filter((id) => settings.compareOptions.includes(id)),
+        include_hardlinks: settings.includeHardlinks,
       };
       const report = isWeb
         ? await scanWebFolders(
@@ -563,8 +619,9 @@ export function App({ config }: { config: CleanerAppConfig }) {
               finding_label: config.findingPhaseLabel,
               analyzing_label: config.standardAnalyzingLabel,
               standard_fingerprint: config.webStandardFingerprint,
+              read_details: config.webDetails,
             },
-            setProgress,
+            setWebProgress,
             () => webCancelledRef.current
           )
         : useAndroidSafMode && hasAndroidSafScanner()
@@ -575,9 +632,9 @@ export function App({ config }: { config: CleanerAppConfig }) {
               include_hidden: options.include_hidden,
               min_size: options.min_size,
               mode: options.mode,
+              compare: options.compare,
             })
           : await invoke<ScanReport>("start_scan", { roots, options });
-      setErrors(report.errors);
       const sorted = report.groups.map((g) => [...g].sort(byName));
       const initialRule: KeepRuleConfig = compare
         ? { manual: false, criteria: ["name_asc"] }
@@ -589,16 +646,55 @@ export function App({ config }: { config: CleanerAppConfig }) {
       setChecked(pick(sorted, initialRule));
       setActivePhoto(sorted[0]?.[0]);
       setNav("results");
-      showNotice(
-        `${report.count} scanned · ${sorted.length} ${sorted.length === 1 ? "group" : "groups"}${
-          report.errors.length ? ` · ${report.errors.length} skipped` : ""
-        }`
-      );
+      const summary = `${report.count} scanned · ${sorted.length} ${
+        sorted.length === 1 ? "group" : "groups"
+      }${report.errors.length ? ` · ${report.errors.length} skipped` : ""}`;
+      showNotice(summary);
+      logActivity({ title: `Scan: ${summary}`, errors: report.errors });
     } catch (err) {
-      showNotice(String(err));
+      const text = err instanceof Error ? err.message : String(err);
+      if (/cancelled/i.test(text)) showNotice(text);
+      else reportError("Scan failed", err);
     } finally {
       setBusy(false);
     }
+  }
+
+  /**
+   * Show the outcome and keep whatever is still duplicated on screen. `removed` is null when the
+   * platform cannot tell which files are gone, in which case the results are no longer reliable.
+   */
+  function finishCleanup(
+    verb: string,
+    destination: string | null,
+    count: number,
+    removed: number[] | null,
+    skipped: string[]
+  ) {
+    const gone = new Set(removed ?? []);
+    const targets = selectedList.filter((item) => !removed || gone.has(item.id));
+    const remaining = removed && groups ? dropRemoved(groups, gone) : [];
+    if (remaining.length > 0) {
+      const alive = new Set(remaining.flatMap((g) => g.map((p) => p.id)));
+      setGroups(remaining);
+      setChecked(new Set([...checked].filter((id) => alive.has(id))));
+      setActivePhoto((prev) => (prev && alive.has(prev.id) ? prev : remaining[0][0]));
+    } else {
+      setGroups(null);
+      setActivePhoto(undefined);
+      setChecked(new Set());
+      setNav("scan");
+    }
+    setHistory([]);
+
+    const what = `${count} ${count === 1 ? config.itemNounSingular : config.itemNounPlural}`;
+    const tail = skipped.length ? ` · ${skipped.length} skipped` : "";
+    showNotice(`${verb} ${what}${tail}`);
+    logActivity({
+      title: `${verb} ${what}${destination ? ` to ${destination}` : ""}${tail}`,
+      items: count > 0 ? targets.map((item) => formatPath(item.path)) : [],
+      errors: skipped,
+    });
   }
 
   async function handleCleanup() {
@@ -627,7 +723,11 @@ export function App({ config }: { config: CleanerAppConfig }) {
         }
         const hitsExactRoot = roots.some((r) => normalizeFolderKey(r.path) === targetNorm);
         if (hitsExactRoot) {
-          showNotice("Choose a separate subfolder inside Pictures/ or DCIM/");
+          showNotice(
+            isAudioMediaMode
+              ? "Choose a separate subfolder inside Music/, Podcasts/, Audiobooks/, or Recordings/"
+              : "Choose a separate subfolder inside Pictures/ or DCIM/"
+          );
           return;
         }
       }
@@ -636,6 +736,14 @@ export function App({ config }: { config: CleanerAppConfig }) {
     const chosenFolder = confirmState.folder;
     const chosenSafUri = confirmState.safUri;
     const chosenPaths = selectedList.map((item) => item.path);
+    const destinationLabel =
+      selectedMode !== "folder"
+        ? null
+        : useSafDestination
+          ? confirmState.safLabel || confirmState.safUri
+          : chosenFolder && formatPath(chosenFolder);
+    const doneVerb =
+      selectedMode === "folder" ? "Moved" : selectedMode === "permanent" ? "Deleted" : "Trashed";
     setConfirmState(null);
     setBusy(true);
 
@@ -651,23 +759,18 @@ export function App({ config }: { config: CleanerAppConfig }) {
           [...checked],
           action,
           pruneEmpty,
-          setProgress,
+          setWebProgress,
           () => webCancelledRef.current
         );
-        setErrors(report.errors);
-        setGroups(null);
-        setActivePhoto(undefined);
-        setChecked(new Set());
-        setHistory([]);
-        setNav("scan");
-        const verb = selectedMode === "folder" ? "Moved" : "Deleted";
-        showNotice(
-          `${verb}: ${report.count} ${report.count === 1 ? "file" : "files"}${
-            report.errors.length ? ` · ${report.errors.length} skipped` : ""
-          }`
+        finishCleanup(
+          selectedMode === "folder" ? "Moved" : "Deleted",
+          destinationLabel,
+          report.count,
+          report.removed ?? null,
+          report.errors
         );
       } catch (err) {
-        showNotice(err instanceof Error ? err.message : String(err));
+        reportError("Cleanup failed", err);
       } finally {
         setBusy(false);
       }
@@ -685,20 +788,15 @@ export function App({ config }: { config: CleanerAppConfig }) {
           chosenSafUri || "",
           pruneEmpty
         );
-        setErrors(report.errors);
-        setGroups(null);
-        setActivePhoto(undefined);
-        setChecked(new Set());
-        setHistory([]);
-        setNav("scan");
-        const verb = selectedMode === "folder" ? "Moved" : "Deleted";
-        showNotice(
-          `${verb}: ${report.count} ${report.count === 1 ? "file" : "files"}${
-            report.errors.length ? ` · ${report.errors.length} skipped` : ""
-          }`
+        finishCleanup(
+          selectedMode === "folder" ? "Moved" : "Deleted",
+          destinationLabel,
+          report.count,
+          report.removed ?? null,
+          report.errors
         );
       } catch (err) {
-        showNotice(err instanceof Error ? err.message : String(err));
+        reportError("Cleanup failed", err);
       } finally {
         setBusy(false);
       }
@@ -709,73 +807,64 @@ export function App({ config }: { config: CleanerAppConfig }) {
     if (!isSafOnlyApp && isAndroidScoped && hasAndroidMediaCleanup()) {
       setProgress({ phase: "Verifying matches", done: 0, total: checked.size });
       try {
-        const verified = await invoke<{ paths: string[]; errors: string[] }>(
+        const verified = await invoke<{ ids: number[]; paths: string[]; errors: string[] }>(
           "prepare_mobile_cleanup",
           { ids: [...checked] }
         );
         if (verified.paths.length === 0) {
-          setErrors(verified.errors);
-          showNotice(
-            verified.errors.length
-              ? `Skipped ${verified.errors.length} changed ${verified.errors.length === 1 ? "file" : "files"}`
-              : "No files ready to remove"
-          );
+          const summary = verified.errors.length
+            ? `Skipped ${verified.errors.length} changed ${verified.errors.length === 1 ? "file" : "files"}`
+            : "No files ready to remove";
+          showNotice(summary);
+          logActivity({ title: summary, errors: verified.errors });
           return;
         }
 
         let res;
-        let verb = "Removed";
         if (selectedMode === "folder") {
           setProgress({
             phase: "Moving to folder",
             done: 0,
             total: verified.paths.length,
           });
-          verb = "Moved";
           res = useSafDestination && chosenSafUri
             ? await runAndroidSafMove(verified.paths, chosenSafUri)
             : await runAndroidMediaMove(verified.paths, chosenFolder!);
         } else {
           const mode = selectedMode === "permanent" ? "permanent" : "trash";
           setProgress({
-            phase: mode === "trash" ? "Moving to Trash" : "Deleting photos",
+            phase: mode === "trash" ? "Moving to Trash" : `Deleting ${config.itemNounPlural}`,
             done: 0,
             total: verified.paths.length,
           });
-          verb = mode === "trash" ? "Moved to Trash" : "Deleted";
           res = await runAndroidMediaCleanup(verified.paths, mode);
         }
 
         if (res.cancelled) {
-          if (verified.errors.length) setErrors(verified.errors);
+          if (verified.errors.length) {
+            logActivity({ title: "Cleanup cancelled", errors: verified.errors });
+          }
           showNotice(res.error || "Cancelled");
           return;
         }
         if (!res.ok) {
-          const errs = [...verified.errors, res.error].filter(Boolean);
-          setErrors(errs);
-          showNotice(res.error || "Cleanup failed");
+          reportError("Cleanup failed", res.error || "Cleanup failed");
           return;
         }
 
-        await invoke("clear_scan_session").catch(() => {});
         const errs = [...verified.errors];
         if (res.skipped > 0) {
           errs.push(`${res.skipped} file(s) could not be processed`);
         }
-        setErrors(errs);
-        setGroups(null);
-        setActivePhoto(undefined);
-        setChecked(new Set());
-        setHistory([]);
-        setNav("scan");
-        showNotice(
-          `${verb}: ${res.count} ${res.count === 1 ? "file" : "files"}${
-            errs.length ? ` · ${errs.length} skipped` : ""
-          }`
-        );
+        // The media store only reports how many files it skipped, not which ones.
+        const removed = res.skipped > 0 ? null : verified.ids;
+        await (removed
+          ? invoke("forget_files", { ids: removed })
+          : invoke("clear_scan_session")
+        ).catch(() => {});
+        finishCleanup(doneVerb, destinationLabel, res.count, removed, errs);
       } catch (err) {
-        showNotice(String(err));
+        reportError("Cleanup failed", err);
       } finally {
         setBusy(false);
       }
@@ -801,19 +890,15 @@ export function App({ config }: { config: CleanerAppConfig }) {
         const scanTargets = chosenFolder ? [...chosenPaths, chosenFolder] : chosenPaths;
         notifyAndroidMediaScan(scanTargets);
       }
-      setErrors(report.errors);
-      setGroups(null);
-      setActivePhoto(undefined);
-      setChecked(new Set());
-      setHistory([]);
-      setNav("scan");
-      showNotice(
-        `Removed ${report.count} ${report.count === 1 ? "file" : "files"}${
-          report.errors.length ? ` · ${report.errors.length} skipped` : ""
-        }`
+      finishCleanup(
+        doneVerb,
+        destinationLabel,
+        report.count,
+        report.removed ?? null,
+        report.errors
       );
     } catch (err) {
-      showNotice(String(err));
+      reportError("Cleanup failed", err);
     } finally {
       setBusy(false);
     }
@@ -859,7 +944,7 @@ export function App({ config }: { config: CleanerAppConfig }) {
       try {
         await invoke("open_external_url", { url });
       } catch (err) {
-        showNotice(String(err));
+        reportError("Could not open the link", err);
       }
       return;
     }
@@ -876,7 +961,7 @@ export function App({ config }: { config: CleanerAppConfig }) {
     try {
       await invoke("open_containing_folder", { path });
     } catch (err) {
-      showNotice(String(err));
+      reportError("Could not open the folder", err);
     }
   }
 
@@ -928,9 +1013,12 @@ export function App({ config }: { config: CleanerAppConfig }) {
       <NavRail
         active={nav}
         groupCount={groups ? groups.length : null}
-        errorCount={errors.length}
+        errorCount={unseenErrors}
         disabled={busy}
-        onSelect={setNav}
+        onSelect={(next) => {
+          if (next === "activity") setUnseenErrors(0);
+          setNav(next);
+        }}
       />
 
       <main className="main-canvas">
@@ -951,10 +1039,18 @@ export function App({ config }: { config: CleanerAppConfig }) {
               busy={busy}
               onModeChange={setCompare}
               onAddPicker={addViaPicker}
-              onAddPaths={(paths) => addRootPaths(paths, false)}
+              onAddPaths={(paths) => {
+                void invoke<string[]>("filter_directories", { paths })
+                  .catch(() => paths)
+                  .then((folders) => {
+                    if (folders.length > 0) addRootPaths(folders, false);
+                    else showNotice("Drop folders, not single files");
+                  });
+              }}
               onAddDroppedItems={(items, protect) => {
-                void addDroppedWebHandles(items).then((keys) => {
-                  if (keys.length > 0) addRootPaths(keys, protect);
+                void addDroppedWebHandles(items).then(({ added, rejected }) => {
+                  if (added.length > 0) addRootPaths(added, protect);
+                  if (rejected.length > 0) showNotice(rejected.join(" · "));
                 });
               }}
               onReorder={reorderRoot}
@@ -976,6 +1072,7 @@ export function App({ config }: { config: CleanerAppConfig }) {
               readOnly={webReadOnly}
               supportsVisualThumbnails={config.supportsVisualThumbnails}
               supportsAudioPreview={Boolean(config.supportsAudioPreview)}
+              detailsLabel={config.detailsLabel}
               audioMeta={audioMeta}
               audioSrc={audioSrc}
               formatGroups={config.formatGroups}
@@ -1009,10 +1106,10 @@ export function App({ config }: { config: CleanerAppConfig }) {
 
           {nav === "activity" && (
             <ActivityView
-              errors={errors}
-              onClear={() => setErrors([])}
+              entries={activity}
+              onClear={() => setActivity([])}
               onCopy={() => {
-                void copyTextToClipboard(errors.join("\n")).then((ok) =>
+                void copyTextToClipboard(activityToText(activity)).then((ok) =>
                   showNotice(ok ? "Copied log" : "Copy failed")
                 );
               }}
@@ -1095,10 +1192,8 @@ export function App({ config }: { config: CleanerAppConfig }) {
               onClick={() => {
                 if (isWeb) {
                   webCancelledRef.current = true;
-                  clearWebSession();
                 } else if (useAndroidSafMode && hasAndroidSafScanner()) {
                   cancelAndroidSafOperation();
-                  clearAndroidSafSession();
                 } else {
                   invoke("cancel_operation").catch(() => {});
                 }
@@ -1110,8 +1205,11 @@ export function App({ config }: { config: CleanerAppConfig }) {
         )}
 
         {!busy && notice && (
-          <div className="m3-snackbar" role="status">
-            <span>{notice}</span>
+          <div
+            className={`m3-snackbar ${notice.isError ? "is-error" : ""}`}
+            role={notice.isError ? "alert" : "status"}
+          >
+            <span>{notice.text}</span>
             <button type="button" className="snackbar-dismiss" onClick={() => setNotice(null)}>
               Dismiss
             </button>
@@ -1126,11 +1224,10 @@ export function App({ config }: { config: CleanerAppConfig }) {
           </h2>
           <p className="dialog-sub tabular">{formatBytes(selectedBytes)}</p>
 
-          <ul className="confirm-list">
-            {selectedList.map((item) => (
-              <li key={item.id}>{formatPath(item.path)}</li>
-            ))}
-          </ul>
+          <LongList
+            className="confirm-list"
+            lines={selectedList.map((item) => formatPath(item.path))}
+          />
 
           {(() => {
             const actionOptions = [
@@ -1212,7 +1309,7 @@ export function App({ config }: { config: CleanerAppConfig }) {
                 )}
                 {invalidMediaStorePath && (
                   <p className="danger-note">
-                    On Android 11+, destination must be inside Pictures/ or DCIM/ (or enable SAF in Settings).
+                    {mediaRootError}
                   </p>
                 )}
               </>

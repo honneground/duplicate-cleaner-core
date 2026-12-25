@@ -382,6 +382,23 @@ pub fn download_and_apply_desktop_update(
     apply_verified_desktop_package(brand, app, &clean_tag, install_kind, &download_path)
 }
 
+/// Waits for the running app to exit, swaps the executable, and starts it again. The registered
+/// version is only updated once the swap succeeded; if it never does, the old version restarts.
+#[cfg(target_os = "windows")]
+const WINDOWS_SWAP_SCRIPT: &str = "@echo off\r\n\
+setlocal DisableDelayedExpansion\r\n\
+for /l %%i in (1,1,20) do (\r\n\
+  ping 127.0.0.1 -n 2 > nul\r\n\
+  move /y \"%DC_SRC%\" \"%DC_DST%\" > nul 2>&1\r\n\
+  if not errorlevel 1 goto swapped\r\n\
+)\r\n\
+goto restart\r\n\
+:swapped\r\n\
+if defined DC_KEY reg add \"%DC_KEY%\" /v DisplayVersion /t REG_SZ /d \"%DC_VERSION%\" /f > nul 2>&1\r\n\
+:restart\r\n\
+start \"\" \"%DC_DST%\"\r\n\
+del /f /q \"%~f0\" > nul 2>&1\r\n";
+
 #[cfg(target_os = "windows")]
 fn apply_verified_desktop_package(
     brand: &AppBrandConfig,
@@ -430,48 +447,27 @@ fn apply_verified_desktop_package(
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if key_exists {
-        let version = clean_tag.trim_start_matches('v');
-        let _ = Command::new("reg")
-            .args([
-                "add",
-                &uninstall_key,
-                "/v",
-                "DisplayVersion",
-                "/t",
-                "REG_SZ",
-                "/d",
-                version,
-                "/f",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-
     let script_path = std::env::temp_dir().join(format!("dc-update-{pid}.cmd"));
-    let src_s = staged_exe.to_string_lossy();
-    let dst_s = current_exe.to_string_lossy();
-    let script = format!(
-        "@echo off\r\n\
-setlocal\r\n\
-set \"SRC={src_s}\"\r\n\
-set \"DST={dst_s}\"\r\n\
-for /l %%i in (1,1,20) do (\r\n\
-  ping 127.0.0.1 -n 2 > nul\r\n\
-  move /y \"%SRC%\" \"%DST%\" > nul 2>&1\r\n\
-  if not errorlevel 1 (\r\n\
-    start \"\" \"%DST%\"\r\n\
-    goto cleanup\r\n\
-  )\r\n\
-)\r\n\
-:cleanup\r\n\
-del /f /q \"%~f0\" > nul 2>&1\r\n"
-    );
-    fs::write(&script_path, script).map_err(|e| format!("Could not write updater script: {e}"))?;
+    fs::write(&script_path, WINDOWS_SWAP_SCRIPT)
+        .map_err(|e| format!("Could not write updater script: {e}"))?;
 
-    Command::new("cmd.exe")
-        .args(["/C", &script_path.to_string_lossy()])
-        .creation_flags(CREATE_NO_WINDOW)
+    // Paths travel through the environment (UTF-16), never through the script text, so install
+    // folders with non-ASCII characters, `%` or `&` work on every console code page.
+    let mut updater = Command::new("cmd.exe");
+    updater
+        .arg("/C")
+        .arg(&script_path)
+        .env("DC_SRC", &staged_exe)
+        .env("DC_DST", &current_exe)
+        .creation_flags(CREATE_NO_WINDOW);
+    if key_exists {
+        updater
+            .env("DC_KEY", &uninstall_key)
+            .env("DC_VERSION", clean_tag.trim_start_matches('v'));
+    } else {
+        updater.env_remove("DC_KEY");
+    }
+    updater
         .spawn()
         .map_err(|e| format!("Could not start updater script: {e}"))?;
 
@@ -717,5 +713,43 @@ mod tests {
 
         let tampered_sums = format!("{digest_hex}  other-file.bin\n");
         assert!(verify_sums_signature(tampered_sums.as_bytes(), &sig_b64, &pub_b64).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn swap_script_handles_non_ascii_and_special_characters_in_paths() {
+        assert!(WINDOWS_SWAP_SCRIPT.is_ascii());
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("程序 100% café");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("new.cmd"), dir.join("应用.cmd"));
+        // The "app" is a script that proves it was started from the right folder, then exits.
+        std::fs::write(&src, "@echo off\r\ncd /d \"%~dp0\"\r\necho new> started.txt\r\nexit\r\n").unwrap();
+        std::fs::write(&dst, "old").unwrap();
+        let script = root.path().join("swap.cmd");
+        std::fs::write(&script, WINDOWS_SWAP_SCRIPT).unwrap();
+
+        let _ = std::process::Command::new("cmd.exe")
+            .arg("/C")
+            .arg(&script)
+            .env("DC_SRC", &src)
+            .env("DC_DST", &dst)
+            .env_remove("DC_KEY")
+            // The started window must not keep the test runner's pipes open.
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!src.exists() && std::fs::read_to_string(&dst).unwrap().contains("started"));
+        assert!(!script.exists(), "script removes itself");
+        let marker = dir.join("started.txt");
+        for _ in 0..50 {
+            if marker.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("updated app was not started");
     }
 }

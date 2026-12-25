@@ -53,7 +53,6 @@ declare global {
         destTreeUri: string,
         pruneEmpty: boolean
       ) => void;
-      clearSafSession?: () => void;
       canInstallUpdates?: () => boolean;
       openInstallPermissionSettings?: () => void;
       downloadUpdate?: (tag: string, assetName: string) => void;
@@ -245,6 +244,7 @@ export function startAndroidSafScan(
     include_hidden: boolean;
     min_size: number;
     mode?: "standard" | "fast";
+    compare?: string[];
   }
 ): Promise<ScanReport> {
   return new Promise((resolve, reject) => {
@@ -292,14 +292,6 @@ export function getAndroidSafProgress(): ProgressSnapshot | null {
 export function cancelAndroidSafOperation(): void {
   try {
     window.AndroidSystemBars?.cancelSafOperation?.();
-  } catch {
-    // Ignore when unavailable.
-  }
-}
-
-export function clearAndroidSafSession(): void {
-  try {
-    window.AndroidSystemBars?.clearSafSession?.();
   } catch {
     // Ignore when unavailable.
   }

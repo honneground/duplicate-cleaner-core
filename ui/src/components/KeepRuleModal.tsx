@@ -3,7 +3,7 @@ import { ChevronDownIcon, ChevronUpIcon, CloseIcon, DragHandleIcon, PlusIcon } f
 import { M3Select } from "./M3Select.tsx";
 import { Modal } from "./Modal.tsx";
 import {
-  KEEP_CRITERIA,
+  availableCriteria,
   nextTieBreakerCriterion,
   type KeepCriterion,
   type KeepRuleConfig,
@@ -15,6 +15,8 @@ type KeepRuleModalProps = {
   value: KeepRuleConfig;
   title?: string;
   applyLabel?: string;
+  /** What the app calls a file's descriptive fields, if it reads them. */
+  detailsLabel?: string;
   onApply: (next: KeepRuleConfig) => void;
   onClose: () => void;
 };
@@ -25,6 +27,7 @@ export function KeepRuleModal({
   value,
   title = "Keep rules",
   applyLabel = "Apply",
+  detailsLabel,
   onApply,
   onClose,
 }: KeepRuleModalProps) {
@@ -33,7 +36,7 @@ export function KeepRuleModal({
     value.criteria.length > 0 ? [...value.criteria] : ["name_asc"]
   );
 
-  const nextSuggestion = nextTieBreakerCriterion(criteria);
+  const nextSuggestion = nextTieBreakerCriterion(criteria, Boolean(detailsLabel));
 
   function updateLevel(index: number, nextId: KeepCriterion) {
     setCriteria((prev) => prev.map((id, i) => (i === index ? nextId : id)));
@@ -67,6 +70,10 @@ export function KeepRuleModal({
       <h2 className="dialog-title">{title}</h2>
       <p className="dialog-sub">
         When two copies tie, the next rule decides which one to keep.
+        {detailsLabel &&
+          !manual &&
+          criteria.includes("info_most") &&
+          ` Most Complete Info keeps the copy with the most fields filled in, listed under ${detailsLabel} in Results.`}
       </p>
 
       <div className="dialog-option">
@@ -89,7 +96,7 @@ export function KeepRuleModal({
       ) : (
         <div className="rule-levels">
           {criteria.map((criterion, index) => {
-            const options = KEEP_CRITERIA.filter(
+            const options = availableCriteria(Boolean(detailsLabel)).filter(
               (c) => c.id === criterion || !criteria.includes(c.id)
             ).map((c) => ({ value: c.id, label: c.label }));
             const dragging = reorder.isDragging(index);

@@ -10,9 +10,12 @@ export type Photo = {
   width: number;
   height: number;
   frames?: number;
+  /** Names of the filled-in descriptive fields; absent when copies cannot differ in them. */
+  details?: string[];
 };
 
 export type KeepCriterion =
+  | "info_most"
   | "name_asc"
   | "name_desc"
   | "size_asc"
@@ -29,6 +32,7 @@ export type KeepRuleConfig = {
 };
 
 export const KEEP_CRITERIA: { id: KeepCriterion; label: string; shortLabel: string }[] = [
+  { id: "info_most", label: "Most Complete Info", shortLabel: "Most Complete Info" },
   { id: "name_asc", label: "First by Name", shortLabel: "First by Name" },
   { id: "name_desc", label: "Last by Name", shortLabel: "Last by Name" },
   { id: "size_asc", label: "Smallest File Size", shortLabel: "Smallest Size" },
@@ -40,7 +44,12 @@ export const KEEP_CRITERIA: { id: KeepCriterion; label: string; shortLabel: stri
   { id: "path_deep", label: "Longest Path (Most Folders)", shortLabel: "Longest Path" },
 ];
 
-export type KeepCriterionDimension = "name" | "size" | "path" | "time" | "folder";
+/** Rules offered by an app; only some apps know how complete a file's information is. */
+export function availableCriteria(supportsInfo: boolean): typeof KEEP_CRITERIA {
+  return KEEP_CRITERIA.filter((c) => supportsInfo || c.id !== "info_most");
+}
+
+export type KeepCriterionDimension = "info" | "name" | "size" | "path" | "time" | "folder";
 
 const DIMENSION_DEFAULTS: KeepCriterion[] = [
   "name_asc",
@@ -52,6 +61,8 @@ const DIMENSION_DEFAULTS: KeepCriterion[] = [
 
 export function criterionDimension(criterion: KeepCriterion): KeepCriterionDimension {
   switch (criterion) {
+    case "info_most":
+      return "info";
     case "name_asc":
     case "name_desc":
       return "name";
@@ -69,14 +80,26 @@ export function criterionDimension(criterion: KeepCriterion): KeepCriterionDimen
   }
 }
 
-export function nextTieBreakerCriterion(current: KeepCriterion[]): KeepCriterion | null {
+export function nextTieBreakerCriterion(
+  current: KeepCriterion[],
+  supportsInfo = false
+): KeepCriterion | null {
   const used = new Set(current.map(criterionDimension));
-  return DIMENSION_DEFAULTS.find((c) => !used.has(criterionDimension(c))) ?? null;
+  const candidates = supportsInfo
+    ? (["info_most", ...DIMENSION_DEFAULTS] as KeepCriterion[])
+    : DIMENSION_DEFAULTS;
+  return candidates.find((c) => !used.has(criterionDimension(c))) ?? null;
 }
 
 export const DEFAULT_KEEP_RULE: KeepRuleConfig = {
   manual: false,
   criteria: ["name_asc"],
+};
+
+/** For apps whose copies can differ in tags or properties: do not lose the better-described one. */
+export const DEFAULT_KEEP_RULE_WITH_INFO: KeepRuleConfig = {
+  manual: false,
+  criteria: ["info_most", "name_asc"],
 };
 
 export const rules = [
@@ -167,6 +190,8 @@ export function byName(a: Photo, b: Photo): number {
 
 export function compareCriterion(a: Photo, b: Photo, criterion: KeepCriterion): number {
   switch (criterion) {
+    case "info_most":
+      return (b.details?.length ?? 0) - (a.details?.length ?? 0);
     case "name_asc":
       return collator.compare(stem(a.name), stem(b.name)) || collator.compare(a.name, b.name);
     case "name_desc":
@@ -202,7 +227,13 @@ export function pick(groups: Photo[][], rule: number | KeepRuleConfig): Set<numb
         const cmp = compareCriterion(a, b, criterion);
         if (cmp !== 0) return cmp;
       }
-      return byName(a, b);
+      // Undecided by the chosen rule (e.g. same file name): prefer the original location over a
+      // copy tucked away in a subfolder, then the older file.
+      return (
+        compareCriterion(a, b, "path_shallow") ||
+        compareCriterion(a, b, "oldest") ||
+        byName(a, b)
+      );
     });
     const keeper = group.some((x) => x.protected) ? undefined : sorted[0];
     for (const item of group) {
@@ -233,4 +264,15 @@ export function keepOnly(group: Photo[], keep: Photo, selected: Set<number>): Se
     else next.add(item.id);
   }
   return next;
+}
+
+/** Remove finished files from the results, along with groups that have nothing left to clean. */
+export function dropRemoved(groups: Photo[][], removed: ReadonlySet<number>): Photo[][] {
+  const compare = groups.some((g) => g.some((p) => p.protected));
+  return groups
+    .map((g) => g.filter((p) => !removed.has(p.id)))
+    .filter(
+      (g) =>
+        g.length >= 2 && (!compare || (g.some((p) => p.protected) && g.some((p) => !p.protected)))
+    );
 }

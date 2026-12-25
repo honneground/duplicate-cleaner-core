@@ -1,5 +1,10 @@
-import type { CleanerAppConfig } from "./appConfig.ts";
-import { DEFAULT_KEEP_RULE, normalizeKeepRule, type KeepRuleConfig } from "./rules.ts";
+import type { CleanerAppConfig, MatchOption } from "./appConfig.ts";
+import {
+  DEFAULT_KEEP_RULE,
+  DEFAULT_KEEP_RULE_WITH_INFO,
+  normalizeKeepRule,
+  type KeepRuleConfig,
+} from "./rules.ts";
 import type { ThemeMode } from "./theme.ts";
 
 export type CleanupMode = "trash" | "permanent" | "folder";
@@ -22,16 +27,20 @@ export type AppSettings = {
   /** Selected format/category group IDs (defaults to all groups enabled). */
   enabledFormats: string[];
   minFileSize: number;
+  /** Ids of the enabled `matchOptions`: differences that keep files apart in Standard mode. */
+  compareOptions: string[];
+  includeHardlinks: boolean;
 };
 
 const SCHEMA_VERSION = 3;
 
 export function createDefaultSettings(config: CleanerAppConfig): AppSettings {
+  const keepRule = config.detailsLabel ? DEFAULT_KEEP_RULE_WITH_INFO : DEFAULT_KEEP_RULE;
   return {
     schemaVersion: SCHEMA_VERSION,
     themeMode: "system",
     seedColor: config.defaultSeedColor,
-    defaultKeepRule: { manual: false, criteria: [...DEFAULT_KEEP_RULE.criteria] },
+    defaultKeepRule: { manual: false, criteria: [...keepRule.criteria] },
     defaultCleanupMode: "trash",
     defaultDestination: null,
     androidUseSafMove: false,
@@ -43,6 +52,10 @@ export function createDefaultSettings(config: CleanerAppConfig): AppSettings {
     includeHidden: false,
     enabledFormats: config.formatGroups.map((g) => g.id),
     minFileSize: 0,
+    compareOptions: (config.matchOptions ?? [])
+      .filter((option) => option.defaultOn)
+      .map((option) => option.id),
+    includeHardlinks: false,
   };
 }
 
@@ -110,6 +123,10 @@ export function loadSettings(config: CleanerAppConfig): AppSettings {
           ? "folder"
           : "trash";
 
+    const compareOptions = Array.isArray(parsed.compareOptions)
+      ? parsed.compareOptions
+      : defaults.compareOptions;
+
     const result: AppSettings = {
       schemaVersion: SCHEMA_VERSION,
       themeMode:
@@ -117,7 +134,9 @@ export function loadSettings(config: CleanerAppConfig): AppSettings {
           ? parsed.themeMode
           : defaults.themeMode,
       seedColor,
-      defaultKeepRule: normalizeKeepRule(parsed.defaultKeepRule ?? parsed.defaultRule),
+      defaultKeepRule: normalizeKeepRule(
+        parsed.defaultKeepRule ?? parsed.defaultRule ?? defaults.defaultKeepRule
+      ),
       defaultCleanupMode,
       defaultDestination,
       androidUseSafMove: Boolean(parsed.androidUseSafMove),
@@ -146,6 +165,10 @@ export function loadSettings(config: CleanerAppConfig): AppSettings {
         typeof parsed.minFileSize === "number" && Number.isFinite(parsed.minFileSize) && parsed.minFileSize >= 0
           ? Math.floor(parsed.minFileSize)
           : 0,
+      compareOptions: (config.matchOptions ?? [])
+        .map((option) => option.id)
+        .filter((id) => compareOptions.includes(id)),
+      includeHardlinks: parsed.includeHardlinks === true,
     };
 
     if (legacyRaw || needsV3Migration) {
@@ -167,6 +190,16 @@ export function saveSettings(config: CleanerAppConfig, settings: AppSettings): v
   } catch {
     // Ignore storage quota or private mode failures.
   }
+}
+
+/** Matching options that apply here; Fast mode always compares every byte. */
+export function availableMatchOptions(
+  config: CleanerAppConfig,
+  settings: Pick<AppSettings, "scanMode">,
+  isWeb: boolean
+): MatchOption[] {
+  if (config.scanModes === "exact_file_only" || settings.scanMode === "fast") return [];
+  return (config.matchOptions ?? []).filter((option) => option.web || !isWeb);
 }
 
 export function expandEnabledExtensions(config: CleanerAppConfig, enabledIds: string[]): string[] {

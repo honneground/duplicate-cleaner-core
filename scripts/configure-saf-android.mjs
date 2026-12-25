@@ -237,7 +237,6 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.TreeMap
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -282,10 +281,12 @@ class MainActivity : TauriActivity() {
   private val progPhase = AtomicReference("")
   private val nextId = AtomicInteger(1)
   private val canonicalMode = "${canonicalMode}"
-  private val sessionEntries = ConcurrentHashMap<Int, SafEntry>()
   @Volatile private var sessionGroups: List<List<SafEntry>> = emptyList()
   @Volatile private var sessionRootTreeUris: List<String> = emptyList()
   @Volatile private var sessionExactFile: Boolean = true
+  /** Differences that keep documents apart: "properties" and "text_encoding". */
+  @Volatile private var sessionCompare: Set<String> = emptySet()
+  @Volatile private var sessionCompareMode: Boolean = false
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -530,14 +531,29 @@ class MainActivity : TauriActivity() {
     return out
   }
 
-  private fun normalizeEpubOpf(text: String): String {
-    var out = normalizeLineEndings(text)
-    out = out.replace(
-      Regex("""<meta\\b[^>]*property=["']dcterms:modified["'][^>]*>[\\s\\S]*?</meta>"""),
+  /** Settings inside the book information that change how pages are shown or read aloud. */
+  private val epubDisplaySetting = Regex(
+    """["'](?:rendition:|media:|fixed-layout|original-resolution|primary-writing-mode|orientation-lock|book-type|zero-gutter|zero-margin)"""
+  )
+
+  /**
+   * Drops the book information (title, author, identifier, dates, ...) and keeps display settings.
+   * Scrambled fonts are decoded with the identifier, so it can be kept.
+   */
+  private fun normalizeEpubOpf(text: String, keepIdentifier: Boolean): String =
+    Regex("""<metadata(?=[\\s>])([\\s\\S]*?)</metadata>""").replace(normalizeLineEndings(text)) { block ->
+      block.groupValues[1].split("<").drop(1).filter { element ->
+        (element.startsWith("meta") && epubDisplaySetting.containsMatchIn(element)) ||
+          (keepIdentifier && element.startsWith("dc:identifier"))
+      }.joinToString("") { "<" + it.trimEnd() }
+    }
+
+  /** The EPUB 2 table of contents repeats the identifier, title, and author of the book. */
+  private fun normalizeEpubNcx(text: String): String =
+    normalizeLineEndings(text).replace(
+      Regex("""<(head|docTitle|docAuthor)(?=[\\s>])[\\s\\S]*?</\\1>"""),
       ""
     )
-    return out
-  }
 
   private fun readAllBytes(docUri: Uri): ByteArray {
     val stream = contentResolver.openInputStream(docUri)
@@ -566,13 +582,15 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private fun canonicalDocumentHash(docUri: Uri, name: String): String {
+  private fun canonicalDocumentHash(docUri: Uri, name: String, compare: Set<String>): String {
     val ext = fileExtension(name)
     val plainTextExts = setOf("txt", "md", "csv", "json", "xml", "html", "htm", "tex")
     val ooxmlExts = setOf("docx", "xlsx", "pptx")
     val odfExts = setOf("odt", "ods", "odp")
+    val properties = "properties" in compare
 
     if (ext in plainTextExts) {
+      if ("text_encoding" in compare) return streamSha256(docUri).first
       val raw = readAllBytes(docUri)
       val decoded = decodeStrictUtf8(raw)
       val md = MessageDigest.getInstance("SHA-256")
@@ -602,8 +620,9 @@ class MainActivity : TauriActivity() {
             val normPath = entry.name.replace('\\\\', '/').trimStart('/')
             val lower = normPath.lowercase()
             val skip = when {
-              ext in ooxmlExts -> lower.startsWith("docprops/")
-              ext in odfExts -> lower == "meta.xml" || lower.startsWith("thumbnails/")
+              ext in ooxmlExts -> lower.startsWith("docprops/") &&
+                (!properties || lower.startsWith("docprops/thumbnail"))
+              ext in odfExts -> (lower == "meta.xml" && !properties) || lower.startsWith("thumbnails/")
               else -> false
             }
             if (skip) continue
@@ -619,11 +638,6 @@ class MainActivity : TauriActivity() {
               if (text != null) {
                 data = normalizeOoxmlXml(normPath, text).toByteArray(Charsets.UTF_8)
               }
-            } else if (ext == "epub" && lower.endsWith(".opf")) {
-              val text = decodeStrictUtf8(data)
-              if (text != null) {
-                data = normalizeEpubOpf(text).toByteArray(Charsets.UTF_8)
-              }
             }
             entries[normPath] = data
           }
@@ -631,6 +645,17 @@ class MainActivity : TauriActivity() {
       }
       if (entries.isEmpty()) {
         throw IllegalStateException("Invalid or empty document container")
+      }
+      if (ext == "epub" && !properties) {
+        val keepIdentifier = entries.containsKey("META-INF/encryption.xml")
+        for (entry in entries.entries) {
+          val lower = entry.key.lowercase()
+          val opf = lower.endsWith(".opf")
+          if (!opf && !lower.endsWith(".ncx")) continue
+          val text = decodeStrictUtf8(entry.value) ?: continue
+          val normalized = if (opf) normalizeEpubOpf(text, keepIdentifier) else normalizeEpubNcx(text)
+          entry.setValue(normalized.toByteArray(Charsets.UTF_8))
+        }
       }
       val md = MessageDigest.getInstance("SHA-256")
       val prefix = when {
@@ -659,18 +684,83 @@ class MainActivity : TauriActivity() {
     return updateDigestHex(md)
   }
 
+  /** Filled-in document properties; null for formats that only match when these are equal. */
+  private fun documentDetails(docUri: Uri, name: String): JSONArray? {
+    val ext = fileExtension(name)
+    val ooxml = ext in setOf("docx", "xlsx", "pptx")
+    val epub = ext == "epub"
+    if (!ooxml && !epub && ext !in setOf("odt", "ods", "odp")) return null
+    val part = if (ooxml) "docprops/core.xml" else if (epub) ".opf" else "meta.xml"
+    val fields = if (ooxml) {
+      listOf(
+        "Title" to "dc:title", "Author" to "dc:creator", "Subject" to "dc:subject",
+        "Keywords" to "cp:keywords", "Description" to "dc:description", "Category" to "cp:category"
+      )
+    } else if (epub) {
+      listOf(
+        "Title" to "dc:title", "Author" to "dc:creator", "Subject" to "dc:subject",
+        "Description" to "dc:description", "Publisher" to "dc:publisher", "Date" to "dc:date"
+      )
+    } else {
+      listOf(
+        "Title" to "dc:title", "Author" to "(?:dc:creator|meta:initial-creator)",
+        "Subject" to "dc:subject", "Keywords" to "meta:keyword", "Description" to "dc:description"
+      )
+    }
+    var xml = ""
+    contentResolver.openInputStream(docUri)?.use { input ->
+      ZipInputStream(input).use { zip ->
+        while (true) {
+          val entry = zip.nextEntry ?: break
+          val lower = entry.name.replace('\\\\', '/').trimStart('/').lowercase()
+          if (lower == part || (epub && lower.endsWith(part))) {
+            xml = String(zip.readBytes(), Charsets.UTF_8)
+            break
+          }
+        }
+      }
+    }
+    val out = JSONArray()
+    for ((label, tag) in fields) {
+      if (Regex("<" + tag + "(?:\\\\s[^>]*)?>\\\\s*[^<\\\\s]").containsMatchIn(xml)) out.put(label)
+    }
+    return out
+  }
+
   private fun bucketValid(items: List<Boolean>, compareMode: Boolean): Boolean {
     if (items.size < 2) return false
     if (!compareMode) return true
     return items.any { it } && items.any { !it }
   }
 
+  private val overlapMessage = "Choose separate folders without nested or duplicate paths"
+
+  /** Identifies a document independently of the picked tree (Downloads exposes raw file paths). */
+  private fun documentKey(treeUri: Uri, docId: String): String {
+    val rawPrefix = "raw:/storage/emulated/0"
+    if (docId.startsWith(rawPrefix)) {
+      return "com.android.externalstorage.documents|primary:" + docId.removePrefix(rawPrefix).trim('/')
+    }
+    return "\${treeUri.authority}|\${docId.trimEnd('/')}"
+  }
+
+  private fun keysOverlap(a: String, b: String): Boolean {
+    fun contains(parent: String, child: String): Boolean =
+      child == parent || child.startsWith(if (parent.endsWith(":")) parent else "$parent/")
+    return contains(a, b) || contains(b, a)
+  }
+
+  /** Trashed files must never be offered as the copy to keep. */
+  private fun isSystemTrashName(name: String): Boolean {
+    val lower = name.lowercase()
+    return lower == ".trash" || lower == ".trashes" || lower.startsWith(".trash-") ||
+      lower.startsWith(".trashed-") || lower == "\\$recycle.bin" || lower == "system volume information"
+  }
+
   private fun runSafScan(rootsJson: String, optionsJson: String) {
     Thread {
       try {
         cancelFlag.set(false)
-        sessionEntries.clear()
-        sessionGroups = emptyList()
         setProgress("Finding files", 0, 0)
 
         val rootsArr = JSONArray(rootsJson)
@@ -680,7 +770,6 @@ class MainActivity : TauriActivity() {
         val minSize = opts.optLong("min_size", 0L).coerceAtLeast(0L)
         val scanMode = opts.optString("mode", "fast")
         val useCanonicalDoc = canonicalMode == "document" && scanMode == "standard"
-        sessionExactFile = !useCanonicalDoc
         val extArr = opts.optJSONArray("extensions") ?: JSONArray()
         val allowedExt = HashSet<String>()
         for (i in 0 until extArr.length()) {
@@ -694,6 +783,9 @@ class MainActivity : TauriActivity() {
           if (e.isNotEmpty()) excludedExt.add(e)
         }
         val allowAll = allowedExt.isEmpty()
+        val compareArr = opts.optJSONArray("compare") ?: JSONArray()
+        val compare = HashSet<String>()
+        for (i in 0 until compareArr.length()) compare.add(compareArr.optString(i, ""))
 
         val rootUris = ArrayList<String>()
         var compareMode = false
@@ -702,7 +794,20 @@ class MainActivity : TauriActivity() {
           rootUris.add(r.getString("path"))
           if (r.optBoolean("protected", false)) compareMode = true
         }
-        sessionRootTreeUris = rootUris
+
+        // The same file reached through two roots would look like a duplicate of itself, and
+        // removing that "copy" would delete the only original.
+        val rootKeys = rootUris.map { raw ->
+          val uri = Uri.parse(raw)
+          documentKey(uri, DocumentsContract.getTreeDocumentId(uri))
+        }
+        for (i in rootKeys.indices) {
+          for (j in 0 until i) {
+            if (keysOverlap(rootKeys[i], rootKeys[j])) throw IllegalStateException(overlapMessage)
+          }
+        }
+        // Providers with opaque ids cannot be compared by path; catch those while walking.
+        val seenDocuments = HashSet<String>(rootKeys)
 
         val errors = JSONArray()
         val discovered = ArrayList<DiscoveredSafItem>()
@@ -733,7 +838,11 @@ class MainActivity : TauriActivity() {
                 val size = if (cursor.isNull(3)) 0L else cursor.getLong(3)
                 val lastMod = if (cursor.isNull(4)) 0L else cursor.getLong(4)
 
+                if (isSystemTrashName(name)) continue
                 if (!includeHidden && name.startsWith(".")) continue
+                if (!seenDocuments.add(documentKey(treeUri, childDocId))) {
+                  throw IllegalStateException(overlapMessage)
+                }
                 val relPath = if (relPrefix.isEmpty()) name else "$relPrefix/$name"
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                   if (includeSubfolders) {
@@ -767,7 +876,7 @@ class MainActivity : TauriActivity() {
               }
             }
           } catch (e: IllegalStateException) {
-            if (e.message == "Scan cancelled") throw e
+            if (e.message == "Scan cancelled" || e.message == overlapMessage) throw e
             errors.put("$relPrefix — \${e.message ?: "Cannot read folder"}")
           } catch (e: Exception) {
             errors.put("$relPrefix — \${e.message ?: "Cannot read folder"}")
@@ -831,7 +940,7 @@ class MainActivity : TauriActivity() {
           if (cancelFlag.get()) throw IllegalStateException("Scan cancelled")
           try {
             val hashHex = if (useCanonicalDoc) {
-              canonicalDocumentHash(item.docUri, item.name)
+              canonicalDocumentHash(item.docUri, item.name, compare)
             } else {
               val (rawHash, readSize) = streamSha256(item.docUri)
               if (readSize != item.size) {
@@ -856,7 +965,6 @@ class MainActivity : TauriActivity() {
               lastModified = item.lastModified,
               sha256 = hashHex
             )
-            sessionEntries[id] = entry
             byHash.getOrPut(hashHex) { ArrayList() }.add(entry)
           } catch (e: IllegalStateException) {
             if (e.message == "Scan cancelled") throw e
@@ -874,6 +982,12 @@ class MainActivity : TauriActivity() {
           groups.add(bucket)
           val gArr = JSONArray()
           for (e in bucket) {
+            if (cancelFlag.get()) throw IllegalStateException("Scan cancelled")
+            val details = if (useCanonicalDoc) {
+              try { documentDetails(e.docUri, e.name) } catch (_: Exception) { null }
+            } else {
+              null
+            }
             gArr.put(
               JSONObject()
                 .put("id", e.id)
@@ -887,10 +1001,16 @@ class MainActivity : TauriActivity() {
                 .put("width", 0)
                 .put("height", 0)
                 .put("frames", 1)
+                .putOpt("details", details)
             )
           }
           groupsJson.put(gArr)
         }
+        // Published only now, so a failed or cancelled scan leaves the previous results usable.
+        sessionRootTreeUris = rootUris
+        sessionExactFile = !useCanonicalDoc
+        sessionCompare = compare
+        sessionCompareMode = compareMode
         sessionGroups = groups
 
         val report = JSONObject()
@@ -981,10 +1101,16 @@ class MainActivity : TauriActivity() {
 
         val destTreeUri = if (actionKind == "folder") Uri.parse(destTreeUriStr) else null
         val destDocId = if (destTreeUri != null) {
-          if (sessionRootTreeUris.contains(destTreeUriStr)) {
+          val destId = DocumentsContract.getTreeDocumentId(destTreeUri)
+          val destKey = documentKey(destTreeUri, destId)
+          val overlaps = sessionRootTreeUris.any { raw ->
+            val uri = Uri.parse(raw)
+            keysOverlap(destKey, documentKey(uri, DocumentsContract.getTreeDocumentId(uri)))
+          }
+          if (overlaps) {
             throw IllegalStateException("Choose a folder separate from all scan folders")
           }
-          DocumentsContract.getTreeDocumentId(destTreeUri)
+          destId
         } else null
 
         val plan = ArrayList<Pair<SafEntry, SafEntry>>()
@@ -1002,7 +1128,7 @@ class MainActivity : TauriActivity() {
 
         setProgress("Removing duplicates", 0, plan.size)
         val errors = JSONArray()
-        var count = 0
+        val removed = LinkedHashSet<Int>()
 
         for ((idx, pair) in plan.withIndex()) {
           if (cancelFlag.get()) {
@@ -1011,14 +1137,17 @@ class MainActivity : TauriActivity() {
           }
           val (victim, keeper) = pair
           try {
+            if (documentKey(victim.treeUri, victim.docId) == documentKey(keeper.treeUri, keeper.docId)) {
+              throw IllegalStateException("Both entries are the same file")
+            }
             val kMeta = queryDocMeta(keeper.docUri) ?: throw IllegalStateException("Keep copy missing")
             val vMeta = queryDocMeta(victim.docUri) ?: throw IllegalStateException("File missing")
             if (kMeta.first != keeper.size || vMeta.first != victim.size) {
               throw IllegalStateException("File changed since scan")
             }
             val exactMode = sessionExactFile
-            val kHash = if (exactMode) streamSha256(keeper.docUri).first else canonicalDocumentHash(keeper.docUri, keeper.name)
-            val vHash = if (exactMode) streamSha256(victim.docUri).first else canonicalDocumentHash(victim.docUri, victim.name)
+            val kHash = if (exactMode) streamSha256(keeper.docUri).first else canonicalDocumentHash(keeper.docUri, keeper.name, sessionCompare)
+            val vHash = if (exactMode) streamSha256(victim.docUri).first else canonicalDocumentHash(victim.docUri, victim.name, sessionCompare)
             if (kHash != keeper.sha256 || vHash != victim.sha256 || kHash != vHash) {
               throw IllegalStateException("File content changed since scan")
             }
@@ -1074,6 +1203,8 @@ class MainActivity : TauriActivity() {
               }
             }
 
+            removed.add(victim.id)
+
             if (pruneEmpty) {
               for (parentDocId in victim.parentDocIds.asReversed()) {
                 if (!isDirDocEmpty(victim.treeUri, parentDocId)) break
@@ -1081,17 +1212,18 @@ class MainActivity : TauriActivity() {
                 if (!DocumentsContract.deleteDocument(contentResolver, dirUri)) break
               }
             }
-            count++
           } catch (e: Exception) {
             errors.put("\${victim.displayPath} — \${e.message ?: "Operation failed"}")
           }
           progDone.set(idx + 1)
         }
 
-        sessionEntries.clear()
-        sessionGroups = emptyList()
+        sessionGroups = sessionGroups
+          .map { group -> group.filter { !removed.contains(it.id) } }
+          .filter { group -> bucketValid(group.map { it.isProtected }, sessionCompareMode) }
         val report = JSONObject()
-          .put("count", count)
+          .put("count", removed.size)
+          .put("removed", JSONArray(removed.toList()))
           .put("errors", errors)
           .put("groups", JSONArray())
         dispatchCustomEvent(
@@ -1344,12 +1476,6 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun cancelSafOperation() {
       cancelFlag.set(true)
-    }
-
-    @JavascriptInterface
-    fun clearSafSession() {
-      sessionEntries.clear()
-      sessionGroups = emptyList()
     }
 
     @JavascriptInterface

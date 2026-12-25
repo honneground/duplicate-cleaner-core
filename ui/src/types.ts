@@ -10,6 +10,8 @@ export type ScanReport = {
   groups: Photo[][];
   errors: string[];
   count: number;
+  /** Ids actually moved or deleted (cleanup reports only). */
+  removed?: number[];
 };
 
 export type ProgressSnapshot = {
@@ -93,7 +95,7 @@ export function formatDuration(ms: number): string {
 }
 
 export function formatDate(timestampMs: number): string {
-  return new Date(timestampMs).toLocaleString("en-US", {
+  return new Date(timestampMs).toLocaleString(undefined, {
     year: "numeric",
     month: "short",
     day: "numeric",
@@ -135,4 +137,14 @@ export function formatWrappablePath(raw: string): string {
 export function getFileExtension(name: string): string {
   const dot = name.lastIndexOf(".");
   return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : "";
+}
+
+/** True when both paths are the same folder or one contains the other. */
+export function pathsOverlap(a: string, b: string, ignoreCase: boolean): boolean {
+  const normalize = (raw: string) => {
+    const clean = `${formatPath(raw).replace(/\\/g, "/").replace(/\/+$/, "")}/`;
+    return ignoreCase ? clean.toLowerCase() : clean;
+  };
+  const [x, y] = [normalize(a), normalize(b)];
+  return x.startsWith(y) || y.startsWith(x);
 }

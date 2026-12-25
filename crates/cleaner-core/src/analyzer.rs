@@ -1,5 +1,6 @@
-use anyhow::{ensure, Result};
-use std::path::Path;
+use anyhow::Result;
+use serde::Deserialize;
+use std::{collections::BTreeSet, path::Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,26 +86,17 @@ pub trait FileAnalyzer: Send + Sync + 'static {
     }
 
     /// Analyze a single file when `pre_buckets_by_size(mode)` is false (e.g., decoded image pixels).
-    fn analyze_standard(&self, path: &Path) -> Result<AnalyzedFile> {
-        let _ = path;
+    /// Every difference named in `compare` must change the returned hash.
+    fn analyze_standard(&self, path: &Path, compare: &CompareOptions) -> Result<AnalyzedFile> {
+        let _ = (path, compare);
         Err(anyhow::anyhow!("Standard content analyzer is not configured"))
     }
 
-    /// Re-verify that two candidate files still produce identical content in non-exact-file mode.
-    fn verify_standard_pair(
-        &self,
-        keep_path: &Path,
-        keep_hash: blake3::Hash,
-        candidate_path: &Path,
-        candidate_hash: blake3::Hash,
-    ) -> Result<()> {
-        let first = self.analyze_standard(keep_path)?;
-        let second = self.analyze_standard(candidate_path)?;
-        ensure!(
-            first.hash == keep_hash && second.hash == candidate_hash && first.hash == second.hash,
-            "File contents changed since scan"
-        );
-        Ok(())
+    /// Approximate bytes `analyze_standard` will hold while decoding `path`. Scan workers wait for
+    /// each other when the total would exceed the shared budget.
+    fn estimated_memory(&self, path: &Path) -> u64 {
+        let _ = path;
+        0
     }
 
     /// Optional lightweight metadata lookup performed after exact-file matches are found (e.g., image dimensions).
@@ -115,6 +107,14 @@ pub trait FileAnalyzer: Send + Sync + 'static {
             height: 0,
             frames: 1,
         }
+    }
+
+    /// Names of the descriptive fields a file has filled in (title, location, cover art, ...), or
+    /// `None` when the app has no such notion. Asked only for Standard mode matches, whose copies
+    /// may differ here; the "Most Complete Info" keep rule prefers the longest list.
+    fn details(&self, path: &Path) -> Option<Vec<String>> {
+        let _ = path;
+        None
     }
 
     /// Optional square thumbnail data URL for the Results group header.
@@ -133,6 +133,75 @@ pub trait FileAnalyzer: Send + Sync + 'static {
     fn audio_metadata(&self, path: &Path) -> Result<AudioMetadata> {
         let _ = path;
         Err(anyhow::anyhow!("Audio metadata is not supported for this file type"))
+    }
+}
+
+/// Differences Standard mode normally ignores but the user asked to respect, such as
+/// `color_profile`. Each app defines its own names; the UI lists them in its `matchOptions`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "Vec<String>")]
+pub struct CompareOptions(BTreeSet<String>);
+
+impl From<Vec<String>> for CompareOptions {
+    fn from(names: Vec<String>) -> Self {
+        // Names end up in the tab-separated fingerprint cache.
+        let valid = |name: &String| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        };
+        Self(names.into_iter().filter(valid).collect())
+    }
+}
+
+impl CompareOptions {
+    pub fn new(names: &[&str]) -> Self {
+        names.iter().map(|n| n.to_string()).collect::<Vec<_>>().into()
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.0.contains(name)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Mix extra content into a fingerprint. An empty `extras` leaves the hash as it was, so the
+    /// default settings keep producing the plain content hash.
+    pub fn extend_hash(hash: blake3::Hash, extras: &[(&str, blake3::Hash)]) -> blake3::Hash {
+        if extras.is_empty() {
+            return hash;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"compare:v1\0");
+        hasher.update(hash.as_bytes());
+        for (name, extra) in extras {
+            hasher.update(name.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(extra.as_bytes());
+        }
+        hasher.finalize()
+    }
+}
+
+/// How a scan decided that files match; cleanup re-checks them the same way.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Matching {
+    pub exact_file: bool,
+    pub compare: CompareOptions,
+}
+
+impl Matching {
+    /// Identifies compatible fingerprints in the cache.
+    pub(crate) fn cache_key(&self) -> String {
+        if self.exact_file {
+            return "x".to_string();
+        }
+        let mut key = "s".to_string();
+        for name in &self.compare.0 {
+            key.push(':');
+            key.push_str(name);
+        }
+        key
     }
 }
 
