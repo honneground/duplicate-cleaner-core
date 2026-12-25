@@ -202,6 +202,26 @@ export function availableMatchOptions(
   return (config.matchOptions ?? []).filter((option) => option.web || !isWeb);
 }
 
+export function isMatchOptionChecked(
+  option: Pick<MatchOption, "id" | "invert">,
+  compareOptions: readonly string[]
+): boolean {
+  const active = compareOptions.includes(option.id);
+  return option.invert ? !active : active;
+}
+
+export function toggleMatchOption(
+  option: Pick<MatchOption, "id" | "invert">,
+  compareOptions: readonly string[],
+  checked: boolean
+): string[] {
+  const shouldEnable = option.invert ? !checked : checked;
+  if (shouldEnable) {
+    return compareOptions.includes(option.id) ? [...compareOptions] : [...compareOptions, option.id];
+  }
+  return compareOptions.filter((id) => id !== option.id);
+}
+
 export function expandEnabledExtensions(config: CleanerAppConfig, enabledIds: string[]): string[] {
   const out: string[] = [];
   for (const group of config.formatGroups) {

@@ -24,8 +24,10 @@ export type MatchOption = {
   description: string;
   /** Also available in the browser version. */
   web: boolean;
-  /** On until the user turns it off. State the default in `description`. */
+  /** Enabled by default until the user turns it off. */
   defaultOn?: boolean;
+  /** Invert the switch in Settings (for example, show an enabled-by-default rule as an off "Ignore ..." switch). */
+  invert?: boolean;
 };
 
 export type AndroidStorageMode = "media_images" | "media_audio" | "saf";

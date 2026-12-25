@@ -173,3 +173,31 @@ test("fetchLatestRelease sanitizes untrusted URLs and handles errors", async () 
   }));
   assert.equal(limited.status, "error");
 });
+
+test("inverted match options display as off by default while keeping id active", async () => {
+  const { createDefaultSettings, isMatchOptionChecked, toggleMatchOption } = await import(
+    "../src/settings.ts"
+  );
+  const opt = {
+    id: "animation_timing",
+    title: "Ignore animation speed",
+    description: "Match identical frames regardless of delay.",
+    web: true,
+    defaultOn: true,
+    invert: true,
+  };
+  const defaults = createDefaultSettings({
+    formatGroups: [],
+    matchOptions: [opt],
+  });
+  assert.deepEqual(defaults.compareOptions, ["animation_timing"]);
+  assert.equal(isMatchOptionChecked(opt, defaults.compareOptions), false);
+
+  const ignored = toggleMatchOption(opt, defaults.compareOptions, true);
+  assert.deepEqual(ignored, []);
+  assert.equal(isMatchOptionChecked(opt, ignored), true);
+
+  const restored = toggleMatchOption(opt, ignored, false);
+  assert.deepEqual(restored, ["animation_timing"]);
+  assert.equal(isMatchOptionChecked(opt, restored), false);
+});

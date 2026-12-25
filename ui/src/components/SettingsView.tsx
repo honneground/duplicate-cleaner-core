@@ -36,6 +36,8 @@ import { formatKeepRuleSummary } from "../rules.ts";
 import {
   availableMatchOptions,
   createDefaultSettings,
+  isMatchOptionChecked,
+  toggleMatchOption,
   type AppSettings,
   type CleanupMode,
   type ScanMode,
@@ -722,14 +724,12 @@ export function SettingsView({
                 <span className="setting-sub is-wrap">{option.description}</span>
               </div>
               <Switch
-                checked={settings.compareOptions.includes(option.id)}
+                checked={isMatchOptionChecked(option, settings.compareOptions)}
                 ariaLabel={option.title}
                 onChange={(on) =>
                   update(
                     "compareOptions",
-                    on
-                      ? [...settings.compareOptions, option.id]
-                      : settings.compareOptions.filter((id) => id !== option.id)
+                    toggleMatchOption(option, settings.compareOptions, on)
                   )
                 }
               />
@@ -741,8 +741,8 @@ export function SettingsView({
               <div className="setting-copy">
                 <span className="setting-title">Include hard links</span>
                 <span className="setting-sub is-wrap">
-                  Off (default): several names of one stored file are not listed as duplicates.
-                  Removing one would free no space.
+                  List multiple links to the same stored file as duplicates (removing them does not
+                  free space).
                 </span>
               </div>
               <Switch
@@ -934,6 +934,71 @@ export function SettingsView({
         </section>
 
         <section className="settings-group">
+          <h2 className="settings-heading">More apps</h2>
+          {sisters.map((app) => {
+            const installed = !isWeb && installedSisters.includes(app.slug);
+            const pendingApk = !isWeb && os === "android" ? pendingApks[app.slug] ?? null : null;
+            const launchErr = sisterLaunchError[app.slug];
+            return (
+              <div key={app.slug}>
+                <div className="setting-row is-inline-action">
+                  <div className="about-brand">
+                    <FamilyAppMark slug={app.slug} className="about-app-icon" />
+                    <div className="setting-copy">
+                      <span className="setting-title">{app.name}</span>
+                      <span className="setting-sub is-wrap">
+                        {pendingApk
+                          ? `Downloaded ${pendingApk.tag} · Ready to install`
+                          : app.shortDesc}
+                      </span>
+                    </div>
+                  </div>
+                  {isWeb ? (
+                    <button
+                      type="button"
+                      className="m3-btn m3-btn-tonal"
+                      onClick={() => onOpenUrl(app.webUrl)}
+                    >
+                      <ExternalLinkIcon className="btn-glyph" />
+                      Open
+                    </button>
+                  ) : installed ? (
+                    <button
+                      type="button"
+                      className="m3-btn m3-btn-tonal"
+                      onClick={() => void handleLaunchSister(app)}
+                    >
+                      Open
+                    </button>
+                  ) : os === "android" && pendingApk ? (
+                    <button
+                      type="button"
+                      className="m3-btn m3-btn-filled"
+                      onClick={() => void openSisterModal(app, true)}
+                    >
+                      Install APK
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="m3-btn m3-btn-tonal"
+                      onClick={() => void openSisterModal(app, false)}
+                    >
+                      Get
+                    </button>
+                  )}
+                </div>
+                {launchErr && (
+                  <div className="setting-row setting-subrow is-wrap">
+                    <p className="danger-note update-error-note">{launchErr}</p>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </section>
+
+        <section className="settings-group">
           <h2 className="settings-heading">About</h2>
 
           <div className="setting-row is-inline-action">
@@ -1106,71 +1171,6 @@ export function SettingsView({
             </button>
           </div>
         </section>
-
-        <section className="settings-group">
-          <h2 className="settings-heading">More apps</h2>
-          {sisters.map((app) => {
-            const installed = !isWeb && installedSisters.includes(app.slug);
-            const pendingApk = !isWeb && os === "android" ? pendingApks[app.slug] ?? null : null;
-            const launchErr = sisterLaunchError[app.slug];
-            return (
-              <div key={app.slug}>
-                <div className="setting-row is-inline-action">
-                  <div className="about-brand">
-                    <FamilyAppMark slug={app.slug} className="about-app-icon" />
-                    <div className="setting-copy">
-                      <span className="setting-title">{app.name}</span>
-                      <span className="setting-sub is-wrap">
-                        {pendingApk
-                          ? `Downloaded ${pendingApk.tag} · Ready to install`
-                          : app.shortDesc}
-                      </span>
-                    </div>
-                  </div>
-                  {isWeb ? (
-                    <button
-                      type="button"
-                      className="m3-btn m3-btn-tonal"
-                      onClick={() => onOpenUrl(app.webUrl)}
-                    >
-                      <ExternalLinkIcon className="btn-glyph" />
-                      Open
-                    </button>
-                  ) : installed ? (
-                    <button
-                      type="button"
-                      className="m3-btn m3-btn-tonal"
-                      onClick={() => void handleLaunchSister(app)}
-                    >
-                      Open
-                    </button>
-                  ) : os === "android" && pendingApk ? (
-                    <button
-                      type="button"
-                      className="m3-btn m3-btn-filled"
-                      onClick={() => void openSisterModal(app, true)}
-                    >
-                      Install APK
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="m3-btn m3-btn-tonal"
-                      onClick={() => void openSisterModal(app, false)}
-                    >
-                      Get
-                    </button>
-                  )}
-                </div>
-                {launchErr && (
-                  <div className="setting-row setting-subrow is-wrap">
-                    <p className="danger-note update-error-note">{launchErr}</p>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </section>
       </div>
 
       {!isWeb && updateModalOpen && updateResult?.status === "available" && (
@@ -1223,7 +1223,7 @@ export function SettingsView({
           {needsInstallPerm && verifiedApkPath && (
             <div className="update-status-box">
               <p className="muted-sm">
-                Update verified. Allow installing unknown apps for {config.appName}, then tap Install now.
+                Update verified. Allow installing unknown apps for {config.appName}, then tap Install APK.
               </p>
             </div>
           )}
