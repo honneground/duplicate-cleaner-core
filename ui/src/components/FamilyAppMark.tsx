@@ -119,17 +119,16 @@ export function FamilyAppMark({
               y1="-21.5"
               x2="10.8"
               y2="5.5"
-              stroke="#8F2D56"
-              strokeOpacity="0.58"
+              stroke="#BE829B"
               strokeWidth="4.6"
               strokeLinecap="round"
             />
-            <circle cx="19.5" cy="-21.5" r="5.8" fill="#8F2D56" fillOpacity="0.58" />
+            <circle cx="19.5" cy="-21.5" r="5.8" fill="#BE829B" />
             <circle cx="19.5" cy="-21.5" r="2.3" fill="#FFF7FA" />
             <g transform="translate(9.9 8.2) rotate(18)">
               <rect x="-3.2" y="-4.7" width="6.4" height="9.4" rx="1.8" fill="#8F2D56" />
             </g>
-            <circle cx="19.5" cy="24.5" r="3.5" fill="#8F2D56" fillOpacity="0.28" />
+            <circle cx="19.5" cy="24.5" r="3.5" fill="#E0BECC" />
           </g>
         </g>
       </g>
